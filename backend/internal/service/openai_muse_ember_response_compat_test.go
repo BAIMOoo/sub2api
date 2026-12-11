@@ -25,6 +25,7 @@ func TestMuseEmberResponseChunks(t *testing.T) {
 		{"exec_command", `{"cmd":"a\\\"b\\\\c","x":{"yield_time_ms":3.0},"yield_time_ms":1e3}`, `{"cmd":"a\\\"b\\\\c","x":{"yield_time_ms":3.0},"yield_time_ms":1000}`},
 		{"write_stdin", `{"session_id":1e30}`, `{"session_id":1e30}`},
 		{"write_stdin", `{"session_id":9223372036854775808.0}`, `{"session_id":9223372036854775808.0}`},
+		{"write_stdin", `{"session_id":-9223372036854775808.0,"yield_time_ms":9223372036854775807.0}`, `{"session_id":-9223372036854775808,"yield_time_ms":9223372036854775807}`},
 		{"write_stdin", `{"session_id":-1.5e2,"yield_time_ms":0.25}`, `{"session_id":-150,"yield_time_ms":0.25}`},
 		{"write_stdin", `{"session_id":[1.0],"yield_time_ms":null}`, `{"session_id":[1.0],"yield_time_ms":null}`},
 	}
@@ -53,13 +54,15 @@ func TestMuseEmberResponseChunks(t *testing.T) {
 				item := map[string]any{"type": "function_call", "id": "a", "name": tc.name, "arguments": tc.raw}
 				body, _ := json.Marshal(map[string]any{"output": []any{item}})
 				var full struct{ Output []struct{ Arguments string } }
-				if err := json.Unmarshal(emberResponse(body, false, nil), &full); err != nil || len(full.Output) != 1 || full.Output[0].Arguments != tc.want {
-					t.Fatalf("complete output: %s", body)
+				result := emberResponse(body, false, nil)
+				if err := json.Unmarshal(result, &full); err != nil || len(full.Output) != 1 || full.Output[0].Arguments != tc.want {
+					t.Fatalf("complete output: %s", result)
 				}
 				outputDone, _ := json.Marshal(map[string]any{"type": "response.output_item.done", "item": item})
 				var end struct{ Item struct{ Arguments string } }
-				if err := json.Unmarshal(newEmberStream().event(outputDone), &end); err != nil || end.Item.Arguments != tc.want {
-					t.Fatalf("item done: %s", outputDone)
+				result = newEmberStream().event(outputDone)
+				if err := json.Unmarshal(result, &end); err != nil || end.Item.Arguments != tc.want {
+					t.Fatalf("item done: %s", result)
 				}
 				assertMuseEmberMatrix(t, tc.name, tc.raw, tc.want, size)
 			})
@@ -227,7 +230,11 @@ func TestMuseEmberResponseBounds(t *testing.T) {
 	if !s.failOpenAllCompleted {
 		t.Fatal("missing overload flag")
 	}
+	s.event([]byte(`{"type":"response.output_item.added","output_index":301,"item":{"id":"new","type":"function_call","name":"write_stdin"}}`))
 	for _, event := range []string{
+		`{"type":"response.function_call_arguments.delta","item_id":"new","output_index":301,"delta":"{\"session_id\":14240.0}"}`,
+		`{"type":"response.function_call_arguments.done","item_id":"new","output_index":301,"arguments":"{\"session_id\":14240.0}"}`,
+		`{"type":"response.output_item.done","output_index":301,"item":{"id":"new","type":"function_call","name":"write_stdin","arguments":"{\"session_id\":14240.0}"}}`,
 		`{"type":"response.function_call_arguments.delta","item_id":"id256","output_index":256,"delta":"{\"session_id\":14240.0}"}`,
 		`{"type":"response.function_call_arguments.done","item_id":"id256","output_index":256,"arguments":"{\"session_id\":14240.0}"}`,
 		`{"type":"response.output_item.done","output_index":256,"item":{"id":"id256","type":"function_call","name":"write_stdin","arguments":"{\"session_id\":14240.0}"}}`,
@@ -317,6 +324,81 @@ func TestMuseEmberResponseEvents(t *testing.T) {
 	fallback.event([]byte(`{"type":"response.function_call_arguments.done","output_index":7,"arguments":"{\"session_id\":1.0}"}`))
 	if len(fallback.active) != 0 || len(fallback.indices) != 0 {
 		t.Fatal("index fallback did not release state")
+	}
+}
+
+func TestMuseEmberResponseMixedCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, id           string
+		indexOnly, reverse bool
+		count              int
+	}{
+		{"index-only", "patch", true, false, 1}, {"long-id", strings.Repeat("x", 200), false, false, 1},
+		{"reverse", "patch", true, true, 1}, {"serial", "patch", false, false, 260},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newEmberStream()
+			run := func(v map[string]any) map[string]any {
+				raw, _ := json.Marshal(v)
+				out := s.event(raw)
+				var got map[string]any
+				if err := json.Unmarshal(out, &got); err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			patch := func() {
+				for i := 0; i < tc.count; i++ {
+					id := fmt.Sprintf("%s%d", tc.id, i)
+					item := map[string]any{"id": id, "type": "function_call", "name": "apply_patch", "arguments": `{"input":"ok"}`}
+					run(map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item})
+					for _, pair := range [][2]string{{"delta", "delta"}, {"done", "arguments"}} {
+						typ, field := pair[0], pair[1]
+						event := map[string]any{"type": "response.function_call_arguments." + typ, "output_index": 0, field: `{"input":"ok"}`}
+						if !tc.indexOnly {
+							event["item_id"] = id
+						}
+						if run(event)[field] != event[field] {
+							t.Fatal("patch arguments changed")
+						}
+					}
+					run(map[string]any{"type": "response.output_item.done", "output_index": 0, "item": item})
+				}
+				if len(s.ignored) != 0 || len(s.failOpenIDs) != 0 || s.failOpenAllCompleted {
+					t.Fatal("patch polluted stream state")
+				}
+			}
+			item := map[string]any{"id": "target", "type": "function_call", "name": "write_stdin", "arguments": `{"session_id":14240.0}`}
+			target := func() {
+				run(map[string]any{"type": "response.output_item.added", "output_index": 1, "item": item})
+				for _, pair := range [][2]string{{"delta", "delta"}, {"done", "arguments"}} {
+					typ, field := pair[0], pair[1]
+					got := run(map[string]any{"type": "response.function_call_arguments." + typ, "output_index": 1, "item_id": "target", field: item["arguments"]})
+					if got[field] != `{"session_id":14240}` {
+						t.Fatalf("%s: %v", typ, got)
+					}
+				}
+				got := run(map[string]any{"type": "response.output_item.done", "output_index": 1, "item": item})
+				if got["item"].(map[string]any)["arguments"] != `{"session_id":14240}` {
+					t.Fatalf("item: %v", got)
+				}
+			}
+			order := []func(){patch, target}
+			if tc.reverse {
+				order[0], order[1] = order[1], order[0]
+			}
+			for _, call := range order {
+				call()
+			}
+			got := run(map[string]any{"type": "response.completed", "response": map[string]any{"output": []any{item}}})
+			if got["response"].(map[string]any)["output"].([]any)[0].(map[string]any)["arguments"] != `{"session_id":14240}` {
+				t.Fatalf("completed: %v", got)
+			}
+		})
+	}
+	item := []byte(`{"output":[{"type":"function_call","namespace":"multi_agent_v1","name":"wait_agent","arguments":"{\"timeout_ms\":1.0,\"text\":\"<>&\"}"}]}`)
+	if got := string(emberResponse(item, false, nil)); !strings.Contains(got, `1,\"text\":\"<>&`) {
+		t.Fatalf("namespace or HTML escaping: %s", got)
 	}
 }
 func assertMuseEmberMatrix(t *testing.T, name, raw, want string, size int) {

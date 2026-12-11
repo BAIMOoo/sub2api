@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -127,7 +129,13 @@ func emberField(b []byte, start, end int, field string) (int, int, bool) {
 	return 0, 0, false
 }
 
-type emberItem struct{ Type, Name, Namespace, ID, Arguments string }
+type emberItem struct {
+	Type      string `json:"type"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace"`
+	ID        string `json:"id"`
+	Arguments string `json:"arguments"`
+}
 
 func emberItemEdit(b []byte, a, z int, skip func(string) bool) (int, int, []byte, bool) {
 	var item emberItem
@@ -146,8 +154,11 @@ func emberItemEdit(b []byte, a, z int, skip func(string) bool) (int, int, []byte
 	if !ok || b[x] != '"' {
 		return 0, 0, nil, false
 	}
-	replacement, _ := json.Marshal(value)
-	return x, y, replacement, true
+	var replacement bytes.Buffer
+	enc := json.NewEncoder(&replacement)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(value)
+	return x, y, bytes.TrimSuffix(replacement.Bytes(), []byte("\n")), true
 }
 
 // emberResponse normalizes all output items in one pass, preserving every
@@ -211,21 +222,34 @@ type emberStream struct {
 	active               map[string]*emberArgScanner
 	indices              map[int]string
 	failOpenIDs          map[string]bool
+	ignored              map[[32]byte]*int
 	failOpenAllCompleted bool
 }
 
 func newEmberStream() *emberStream {
-	return &emberStream{active: make(map[string]*emberArgScanner), indices: make(map[int]string), failOpenIDs: make(map[string]bool)}
+	return &emberStream{active: make(map[string]*emberArgScanner), indices: make(map[int]string), failOpenIDs: make(map[string]bool), ignored: make(map[[32]byte]*int)}
+}
+
+// ignoredCall hashes IDs to bound retained memory even for oversized IDs.
+func (s *emberStream) ignoredCall(id string, index *int, release bool) bool {
+	key := sha256.Sum256([]byte(id))
+	for k, i := range s.ignored {
+		if (id != "" && k == key) || (index != nil && i != nil && *i == *index) {
+			if release {
+				delete(s.ignored, k)
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func (s *emberStream) rememberFail(key string) {
-	if key == "" || len(key) > 128 || len(s.failOpenIDs) >= 256 {
+	if s.failOpenAllCompleted || key == "" || len(key) > 128 || len(s.failOpenIDs) >= 256 {
 		s.failOpenAllCompleted = true
 		return
 	}
-	if key != "" {
-		s.failOpenIDs[key] = true
-	}
+	s.failOpenIDs[key] = true
 }
 
 func (s *emberStream) key(id string, index *int) string {
@@ -255,10 +279,41 @@ func (s *emberStream) event(b []byte) []byte {
 	if json.Unmarshal(b, &e) != nil {
 		return b
 	}
+	if (e.Type == "response.function_call_arguments.delta" || e.Type == "response.function_call_arguments.done") && s.ignoredCall(e.ItemID, e.OutputIndex, e.Type != "response.function_call_arguments.delta") {
+		return b
+	}
 	switch e.Type {
 	case "response.output_item.added":
 		params := openAIMuseEmberToolIntegerParams(e.Item.Namespace, e.Item.Name)
-		if e.Item.Type != "function_call" || len(params) == 0 {
+		if e.Item.Type != "function_call" {
+			return b
+		}
+		if len(params) == 0 {
+			if len(s.ignored) >= 256 {
+				s.failOpenAllCompleted = true
+				return b
+			}
+			id := e.Item.ID
+			if id == "" && e.OutputIndex != nil {
+				id = "index:" + strconv.Itoa(*e.OutputIndex)
+			}
+			if id == "" {
+				s.failOpenAllCompleted = true
+				return b
+			}
+			key := sha256.Sum256([]byte(id))
+			if _, exists := s.active[id]; exists || s.ignoredCall(id, e.OutputIndex, false) || (e.OutputIndex != nil && s.indices[*e.OutputIndex] != "") {
+				s.failOpenAllCompleted = true
+				return b
+			}
+			s.ignored[key] = e.OutputIndex
+			return b
+		}
+		if s.failOpenAllCompleted {
+			return b
+		}
+		if s.ignoredCall(e.Item.ID, e.OutputIndex, false) {
+			s.failOpenAllCompleted = true
 			return b
 		}
 		key := e.Item.ID
@@ -328,6 +383,9 @@ func (s *emberStream) event(b []byte) []byte {
 		}
 		s.release(key, e.OutputIndex)
 	case "response.output_item.done":
+		if s.ignoredCall(e.Item.ID, e.OutputIndex, true) {
+			return b
+		}
 		key := s.key(e.Item.ID, e.OutputIndex)
 		call := s.active[key]
 		if call != nil {
