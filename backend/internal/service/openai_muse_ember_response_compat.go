@@ -428,7 +428,7 @@ func (s *emberArgScanner) feed(in string) string {
 		c := in[i]
 		if s.mode == 'o' {
 			if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {
-				out.WriteByte(c)
+				_ = out.WriteByte(c)
 				continue
 			}
 			s.mode = 'a'
@@ -438,14 +438,14 @@ func (s *emberArgScanner) feed(in string) string {
 		if s.mode == 'n' {
 			if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {
 				if len(s.number) == maxNumericTokenBytes {
-					out.Write(s.number)
+					_, _ = out.Write(s.number)
 					if s.continueAfterOverflow {
-						out.WriteByte(c)
+						_ = out.WriteByte(c)
 						s.number = nil
 						s.mode = 'o'
 						continue
 					}
-					out.WriteString(in[i:])
+					_, _ = out.WriteString(in[i:])
 					s.number = nil
 					s.aborted = true
 					return out.String()
@@ -457,7 +457,7 @@ func (s *emberArgScanner) feed(in string) string {
 			if n, ok := emberInteger(value); ok {
 				value = n
 			}
-			out.WriteString(value)
+			_, _ = out.WriteString(value)
 			s.number = nil
 			s.mode = 'a'
 			i--
@@ -468,7 +468,7 @@ func (s *emberArgScanner) feed(in string) string {
 			s.number = append(s.number[:0], c)
 			continue
 		}
-		out.WriteByte(c)
+		_ = out.WriteByte(c)
 		switch s.mode {
 		case 0:
 			if c == '{' {
@@ -477,11 +477,12 @@ func (s *emberArgScanner) feed(in string) string {
 				s.aborted = true
 			}
 		case 'k':
-			if c == '"' {
+			switch c {
+			case '"':
 				s.mode = 'K'
 				s.key = s.key[:0]
 				s.escape = false
-			} else if c == '}' {
+			case '}':
 				s.mode = 'z'
 			}
 		case 'K':
@@ -514,15 +515,16 @@ func (s *emberArgScanner) feed(in string) string {
 			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 				break
 			}
-			if c == '"' {
+			switch c {
+			case '"':
 				s.mode = 's'
 				s.escape = false
-			} else if c == '{' || c == '[' {
+			case '{', '[':
 				s.mode = 'd'
 				s.depth = 1
 				s.quoted = false
 				s.escape = false
-			} else {
+			default:
 				s.mode = 'p'
 			}
 		case 's':
@@ -553,20 +555,22 @@ func (s *emberArgScanner) feed(in string) string {
 				}
 			}
 		case 'p':
-			if c == ',' {
+			switch c {
+			case ',':
 				s.mode = 'k'
-			} else if c == '}' {
+			case '}':
 				s.mode = 'z'
 			}
 		case 'a':
-			if c == ',' {
+			switch c {
+			case ',':
 				s.mode = 'k'
-			} else if c == '}' {
+			case '}':
 				s.mode = 'z'
 			}
 		}
 		if s.aborted {
-			out.WriteString(in[i+1:])
+			_, _ = out.WriteString(in[i+1:])
 			break
 		}
 	}

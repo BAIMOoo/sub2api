@@ -40,7 +40,7 @@ func TestMuseEmberResponseChunks(t *testing.T) {
 					if j > len(tc.raw) {
 						j = len(tc.raw)
 					}
-					got.WriteString(s.feed(tc.raw[i:j]))
+					_, _ = got.WriteString(s.feed(tc.raw[i:j]))
 					if len(s.number) > 64 {
 						t.Fatal("unbounded number")
 					}
@@ -113,9 +113,9 @@ func TestMuseEmberResponseThreeExitsAndScope(t *testing.T) {
 	var source strings.Builder
 	for _, event := range events {
 		raw, _ := json.Marshal(event)
-		source.WriteString("data: ")
-		source.Write(raw)
-		source.WriteString("\n\n")
+		_, _ = source.WriteString("data: ")
+		_, _ = source.Write(raw)
+		_, _ = source.WriteString("\n\n")
 	}
 	for _, tc := range []struct {
 		name, model string
@@ -191,7 +191,7 @@ func TestMuseEmberResponseThreeExitsAndScope(t *testing.T) {
 					}
 					switch event.Type {
 					case "response.function_call_arguments.delta":
-						deltas.WriteString(event.Delta)
+						_, _ = deltas.WriteString(event.Delta)
 						seen++
 						if event.SequenceNumber == 2 && tc.normalized && event.Delta != "" {
 							t.Fatalf("empty frame lost: %q", event.Delta)
@@ -253,7 +253,7 @@ func TestMuseEmberResponseBounds(t *testing.T) {
 		if end > len(raw) {
 			end = len(raw)
 		}
-		out.WriteString(scan.feed(raw[i:end]))
+		_, _ = out.WriteString(scan.feed(raw[i:end]))
 		if len(scan.number) > 64 {
 			t.Fatal("unbounded token")
 		}
@@ -285,15 +285,19 @@ func TestMuseEmberResponseEvents(t *testing.T) {
 	for _, p := range []string{`{"session_id":14240`, `.0`, `}`} {
 		raw, _ := json.Marshal(map[string]any{"type": "response.function_call_arguments.delta", "item_id": "id", "output_index": 0, "delta": p})
 		var v struct{ Delta string }
-		json.Unmarshal(s.event(raw), &v)
-		all.WriteString(v.Delta)
+		if err := json.Unmarshal(s.event(raw), &v); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = all.WriteString(v.Delta)
 	}
 	if all.String() != `{"session_id":14240}` {
 		t.Fatalf("deltas %s", all.String())
 	}
 	done := []byte(`{"type":"response.function_call_arguments.done","item_id":"id","output_index":0,"arguments":"{\"session_id\":14240.0}"}`)
 	var parsed struct{ Arguments string }
-	json.Unmarshal(s.event(done), &parsed)
+	if err := json.Unmarshal(s.event(done), &parsed); err != nil {
+		t.Fatal(err)
+	}
 	if parsed.Arguments != all.String() || len(s.active) != 0 {
 		t.Fatalf("done %s", parsed.Arguments)
 	}
@@ -379,7 +383,8 @@ func TestMuseEmberResponseMixedCalls(t *testing.T) {
 					}
 				}
 				got := run(map[string]any{"type": "response.output_item.done", "output_index": 1, "item": item})
-				if got["item"].(map[string]any)["arguments"] != `{"session_id":14240}` {
+				gotItem, ok := got["item"].(map[string]any)
+				if !ok || gotItem["arguments"] != `{"session_id":14240}` {
 					t.Fatalf("item: %v", got)
 				}
 			}
@@ -391,7 +396,16 @@ func TestMuseEmberResponseMixedCalls(t *testing.T) {
 				call()
 			}
 			got := run(map[string]any{"type": "response.completed", "response": map[string]any{"output": []any{item}}})
-			if got["response"].(map[string]any)["output"].([]any)[0].(map[string]any)["arguments"] != `{"session_id":14240}` {
+			gotResponse, ok := got["response"].(map[string]any)
+			if !ok {
+				t.Fatalf("completed: %v", got)
+			}
+			gotOutput, ok := gotResponse["output"].([]any)
+			if !ok || len(gotOutput) != 1 {
+				t.Fatalf("completed: %v", got)
+			}
+			gotCall, ok := gotOutput[0].(map[string]any)
+			if !ok || gotCall["arguments"] != `{"session_id":14240}` {
 				t.Fatalf("completed: %v", got)
 			}
 		})
@@ -408,9 +422,9 @@ func assertMuseEmberMatrix(t *testing.T, name, raw, want string, size int) {
 	var source strings.Builder
 	add := func(event any) {
 		b, _ := json.Marshal(event)
-		source.WriteString("data: ")
-		source.Write(b)
-		source.WriteString("\n\n")
+		_, _ = source.WriteString("data: ")
+		_, _ = source.Write(b)
+		_, _ = source.WriteString("\n\n")
 	}
 	add(map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item})
 	for i := 0; i < len(raw); i += size {
@@ -465,7 +479,7 @@ func assertMuseEmberMatrix(t *testing.T, name, raw, want string, size int) {
 			}
 			switch event.Type {
 			case "response.function_call_arguments.delta":
-				concat.WriteString(event.Delta)
+				_, _ = concat.WriteString(event.Delta)
 			case "response.function_call_arguments.done":
 				done = event.Arguments == want
 			case "response.output_item.done":
