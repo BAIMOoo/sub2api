@@ -25,6 +25,137 @@ func museEmberTestDecode(t *testing.T, raw []byte) map[string]any {
 	return body
 }
 
+func TestMuseEmberEmptyAllOfToolEntrances(t *testing.T) {
+	body := museEmberTestDecode(t, []byte(`{"tools":[{"type":"web_search"},{"type":"function","name":"custom","parameters":{"allOf":[{}]}},{"type":"namespace","name":"mcp__y3_mcp","tools":[{"type":"function","parameters":{"allOf":[{},{}]}},{"type":"namespace","name":"nested","tools":[{"type":"function","parameters":{"allOf":[{},{},{},{}]}}]}]}],"input":[{"type":"additional_tools","tools":[{"type":"function","parameters":{"allOf":[{}]}},{"type":"namespace","name":"other","tools":[{"type":"function","parameters":{"allOf":[{}]}}]}]}]}`))
+	require.True(t, applyOpenAIMuseEmberRequestCompat(body, codexHTTPLegacy, museEmberTestAccount("https://openrouter.ai/api/v1"), false, "muse-ember", "meta/muse-ember:free"))
+	encoded, err := json.Marshal(body)
+	require.NoError(t, err)
+	for _, path := range []string{"tools.0.parameters", "tools.1.tools.0.parameters", "tools.1.tools.1.tools.0.parameters", "input.0.tools.0.parameters", "input.0.tools.1.tools.0.parameters"} {
+		require.JSONEq(t, `{}`, gjson.GetBytes(encoded, path).Raw, path)
+	}
+	require.False(t, applyOpenAIMuseEmberRequestCompat(body, codexHTTPLegacy, museEmberTestAccount("https://openrouter.ai/api/v1"), false, "muse-ember", "meta/muse-ember:free"))
+}
+
+func TestMuseEmberEmptyAllOfSchemaContainers(t *testing.T) {
+	for _, key := range []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"} {
+		t.Run(key, func(t *testing.T) {
+			schema := map[string]any{key: map[string]any{"allOf": map[string]any{"allOf": []any{map[string]any{}}}}}
+			require.True(t, stripMuseEmberSchemaEmptyAllOf(schema, 0))
+			require.Equal(t, map[string]any{key: map[string]any{"allOf": map[string]any{}}}, schema)
+		})
+	}
+	for _, key := range []string{"additionalProperties", "items", "additionalItems", "contains", "not", "if", "then", "else", "propertyNames", "contentSchema", "unevaluatedItems", "unevaluatedProperties"} {
+		t.Run(key, func(t *testing.T) {
+			schema := map[string]any{key: map[string]any{"allOf": []any{map[string]any{}, map[string]any{}}}}
+			require.True(t, stripMuseEmberSchemaEmptyAllOf(schema, 0))
+			require.Equal(t, map[string]any{key: map[string]any{}}, schema)
+		})
+	}
+	for _, key := range []string{"allOf", "anyOf", "oneOf", "prefixItems", "items"} {
+		t.Run(key+" array", func(t *testing.T) {
+			schema := map[string]any{key: []any{map[string]any{"type": "string", "allOf": []any{map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}}}}}
+			require.True(t, stripMuseEmberSchemaEmptyAllOf(schema, 0))
+			require.Equal(t, map[string]any{key: []any{map[string]any{"type": "string"}}}, schema)
+		})
+	}
+}
+
+func TestMuseEmberEmptyAllOfPreservesData(t *testing.T) {
+	for _, raw := range []string{
+		`{"allOf":[{"required":["a"]}]}`, `{"allOf":[{},{"required":["id"]}]}`,
+		`{"allOf":[]}`, `{"allOf":[{},null]}`, `{"allOf":[{},"x"]}`, `{"allOf":[{},[]]}`,
+		`{"allOf":{}}`, `{"allOf":"x"}`, `{"allOf":null}`,
+		`{"$ref":"#/$defs/target","$defs":{"target":{"type":"object","properties":{}}},"minItems":0}`,
+		`{"properties":{"allOf":{"type":"string"}},"default":{"allOf":[{}]},"const":{"allOf":[{}]},"enum":[{"allOf":[{}]}],"examples":[{"allOf":[{}]}]}`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			schema := museEmberTestDecode(t, []byte(raw))
+			before, err := json.Marshal(schema)
+			require.NoError(t, err)
+			require.False(t, stripMuseEmberSchemaEmptyAllOf(schema, 0))
+			after, err := json.Marshal(schema)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+}
+
+func TestMuseEmberEmptyAllOfDepthLimits(t *testing.T) {
+	deepSchema := map[string]any{"allOf": []any{map[string]any{}}}
+	var root any = deepSchema
+	for i := 0; i <= maxMuseEmberSchemaDepth; i++ {
+		root = map[string]any{"items": root}
+	}
+	require.False(t, stripMuseEmberSchemaEmptyAllOf(root, 0))
+	require.Contains(t, deepSchema, "allOf")
+
+	deepTool := map[string]any{"type": "function", "parameters": map[string]any{"allOf": []any{map[string]any{}}}}
+	var tools any = []any{deepTool}
+	for i := 0; i <= maxMuseEmberSchemaDepth; i++ {
+		tools = []any{map[string]any{"type": "namespace", "tools": tools}}
+	}
+	require.False(t, stripMuseEmberToolListEmptyAllOf(tools, 0))
+	require.Equal(t, map[string]any{"allOf": []any{map[string]any{}}}, deepTool["parameters"])
+}
+
+func TestMuseEmberEmptyAllOfGuardsAndRetryBytes(t *testing.T) {
+	raw := []byte(`{"model":"muse-ember","tools":[{"type":"function","name":"custom","parameters":{"allOf":[{}]}}]}`)
+	original := append([]byte(nil), raw...)
+	for _, tc := range []struct {
+		name, requested, upstream string
+		policy                    codexHTTPPolicy
+		account                   *Account
+		compact                   bool
+	}{
+		{"fixed OAuth", "muse-ember", "muse-ember", codexHTTPExec, &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}, false},
+		{"fixed API key", "muse-ember", "muse-ember", codexHTTPExec, museEmberTestAccount("https://openrouter.ai"), false},
+		{"compact", "muse-ember", "muse-ember", codexHTTPLegacy, museEmberTestAccount("https://openrouter.ai"), true},
+		{"Vertex", "muse-ember", "vertex/muse-ember", codexHTTPLegacy, museEmberTestAccount("http://127.0.0.1:18080/v1"), false},
+		{"other upstream", "muse-ember", "muse-ember", codexHTTPLegacy, museEmberTestAccount("https://example.org/v1"), false},
+		{"other model", "gpt-5", "gpt-5", codexHTTPLegacy, museEmberTestAccount("https://openrouter.ai"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := museEmberTestDecode(t, raw)
+			require.False(t, applyOpenAIMuseEmberRequestCompat(body, tc.policy, tc.account, tc.compact, tc.requested, tc.upstream))
+			encoded, err := json.Marshal(body)
+			require.NoError(t, err)
+			require.JSONEq(t, string(original), string(encoded))
+			require.Equal(t, original, raw)
+		})
+	}
+	body := museEmberTestDecode(t, raw)
+	require.True(t, applyOpenAIMuseEmberRequestCompat(body, codexHTTPLegacy, museEmberTestAccount("https://openrouter.ai"), false, "muse-ember", "muse-ember"))
+	require.Equal(t, original, raw)
+	retry := museEmberTestDecode(t, raw)
+	require.False(t, applyOpenAIMuseEmberRequestCompat(retry, codexHTTPLegacy, museEmberTestAccount("http://127.0.0.1:18080/v1"), false, "muse-ember", "vertex/muse-ember"))
+	encoded, err := json.Marshal(retry)
+	require.NoError(t, err)
+	require.JSONEq(t, string(original), string(encoded))
+}
+
+func TestMuseEmberEmptyAllOfForwardRetryPreservesBytes(t *testing.T) {
+	raw := []byte(`{"model":"muse-ember","stream":false,"input":[{"type":"message","role":"user","content":"hello"}],"tools":[{"type":"function","name":"custom","parameters":{"type":"object","allOf":[{}]}}]}`)
+	original := append([]byte(nil), raw...)
+	for _, tc := range []struct {
+		base, model string
+		wantAllOf   bool
+	}{
+		{"https://openrouter.ai/api/v1", "meta/muse-ember:free", false},
+		{"https://example.org/v1", "vertex/muse-ember", true},
+	} {
+		upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"resp_test","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`))}}
+		svc := newOpenAIImageGenerationControlTestService(upstream)
+		c, _ := newOpenAIImageGenerationControlTestContext(true, "test-client")
+		account := newOpenAIImageGenerationControlTestAccount()
+		account.Credentials["base_url"] = tc.base
+		account.Credentials["model_mapping"] = map[string]any{"muse-ember": tc.model}
+		_, err := svc.Forward(context.Background(), c, account, raw)
+		require.NoError(t, err)
+		require.Equal(t, tc.wantAllOf, gjson.GetBytes(upstream.lastBody, "tools.0.parameters.allOf").Exists())
+		require.Equal(t, original, raw)
+	}
+}
+
 func TestMuseEmberScopesPreserveFixture(t *testing.T) {
 	fixture, err := os.ReadFile("testdata/codex_exec_0171_linux_amd64/standard.json")
 	require.NoError(t, err)

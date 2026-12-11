@@ -69,8 +69,105 @@ func applyOpenAIMuseEmberRequestCompat(body map[string]any, policy codexHTTPPoli
 	if isVertexMuseEmberUpstream(upstreamModel) && minimizeMuseEmberReasoning(body) {
 		changed = true
 	}
-	if isOpenRouterBaseURL(account.GetOpenAIBaseURL()) && stripMuseEmberWebSearch(body) {
-		changed = true
+	if isOpenRouterBaseURL(account.GetOpenAIBaseURL()) {
+		if stripMuseEmberWebSearch(body) {
+			changed = true
+		}
+		if stripMuseEmberEmptyAllOf(body) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+const maxMuseEmberSchemaDepth = 64
+
+func stripMuseEmberEmptyAllOf(body map[string]any) bool {
+	changed := stripMuseEmberToolListEmptyAllOf(body["tools"], 0)
+	if input, ok := body["input"].([]any); ok {
+		for _, raw := range input {
+			item, ok := raw.(map[string]any)
+			if ok && item["type"] == "additional_tools" && stripMuseEmberToolListEmptyAllOf(item["tools"], 0) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func stripMuseEmberToolListEmptyAllOf(raw any, depth int) bool {
+	if depth > maxMuseEmberSchemaDepth {
+		return false
+	}
+	tools, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	for _, rawTool := range tools {
+		tool, ok := rawTool.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch tool["type"] {
+		case "namespace":
+			if stripMuseEmberToolListEmptyAllOf(tool["tools"], depth+1) {
+				changed = true
+			}
+		case "function":
+			if stripMuseEmberSchemaEmptyAllOf(tool["parameters"], 0) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func stripMuseEmberSchemaEmptyAllOf(raw any, depth int) bool {
+	if depth > maxMuseEmberSchemaDepth {
+		return false
+	}
+	schema, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	if allOf, ok := schema["allOf"].([]any); ok && len(allOf) > 0 {
+		empty := true
+		for _, rawEntry := range allOf {
+			entry, ok := rawEntry.(map[string]any)
+			if !ok || len(entry) != 0 {
+				empty = false
+				break
+			}
+		}
+		if empty {
+			delete(schema, "allOf")
+			changed = true
+		}
+	}
+	for _, key := range []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"} {
+		if children, ok := schema[key].(map[string]any); ok {
+			for _, child := range children {
+				if stripMuseEmberSchemaEmptyAllOf(child, depth+1) {
+					changed = true
+				}
+			}
+		}
+	}
+	for _, key := range []string{"additionalProperties", "items", "additionalItems", "contains", "not", "if", "then", "else", "propertyNames", "contentSchema", "unevaluatedItems", "unevaluatedProperties"} {
+		if stripMuseEmberSchemaEmptyAllOf(schema[key], depth+1) {
+			changed = true
+		}
+	}
+	for _, key := range []string{"allOf", "anyOf", "oneOf", "prefixItems", "items"} {
+		if children, ok := schema[key].([]any); ok {
+			for _, child := range children {
+				if stripMuseEmberSchemaEmptyAllOf(child, depth+1) {
+					changed = true
+				}
+			}
+		}
 	}
 	return changed
 }
