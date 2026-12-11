@@ -480,6 +480,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized Responses JSON schema compatibility")
 		}
 	}
+	if !httpPolicy.usesFixedExecContract() && account.IsOpenAIApiKey() && !isCompactRequest && isOpenAIMuseEmberModel(requestedModel, upstreamModel) {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if applyOpenAIMuseEmberRequestCompat(decoded, httpPolicy, account, isCompactRequest, requestedModel, upstreamModel) {
+			markDecodedModified()
+		}
+	}
 
 	imageIntent = imageIntent || IsImageGenerationIntent(openAIResponsesEndpoint, reqModel, nil) || isOpenAIImageGenerationModel(upstreamModel)
 	if imageIntent && !imageGenerationAllowed {
