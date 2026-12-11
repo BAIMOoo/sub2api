@@ -84,7 +84,8 @@ func minimizeMuseEmberReasoning(body map[string]any) bool {
 	filtered := make([]any, 0, len(input))
 	for _, raw := range input {
 		item, ok := raw.(map[string]any)
-		if !ok || item["type"] != "reasoning" {
+		typ, _ := item["type"].(string)
+		if !ok || strings.TrimSpace(typ) != "reasoning" {
 			filtered = append(filtered, raw)
 			continue
 		}
@@ -93,7 +94,7 @@ func minimizeMuseEmberReasoning(body map[string]any) bool {
 			changed = true
 			continue
 		}
-		if len(item) != 2 {
+		if len(item) != 2 || typ != "reasoning" {
 			item = map[string]any{"type": "reasoning", "encrypted_content": encrypted}
 			changed = true
 		}
@@ -202,7 +203,11 @@ func filterMuseEmberWebSearch(raw any) ([]any, bool) {
 func stripMuseEmberWebSearch(body map[string]any) bool {
 	changed, removed := false, false
 	if filtered, ok := filterMuseEmberWebSearch(body["tools"]); ok {
-		body["tools"] = filtered
+		if len(filtered) == 0 {
+			delete(body, "tools")
+		} else {
+			body["tools"] = filtered
+		}
 		changed, removed = true, true
 	}
 	remainingAdditional := false
@@ -238,16 +243,13 @@ func stripMuseEmberWebSearch(body map[string]any) bool {
 			delete(body, "tool_choice")
 			changed = true
 		} else if choice["type"] == "allowed_tools" {
-			if tools, ok := choice["tools"].([]any); ok {
-				if filtered, stripped := filterMuseEmberWebSearch(tools); stripped {
-					choice["tools"] = filtered
-					tools = filtered
-					changed = true
-				}
-				if len(tools) == 0 {
+			if filtered, stripped := filterMuseEmberWebSearch(choice["tools"]); stripped {
+				if len(filtered) == 0 {
 					delete(body, "tool_choice")
-					changed = true
+				} else {
+					choice["tools"] = filtered
 				}
+				changed = true
 			}
 		}
 	}

@@ -38,6 +38,8 @@ func TestMuseEmberScopesPreserveFixture(t *testing.T) {
 		requested, upstream string
 	}{
 		{"fixed OAuth", codexHTTPExec, oauth, false, "muse-ember", "vertex/muse-ember"},
+		{"fixed SetupToken", codexHTTPExec, &Account{Platform: PlatformOpenAI, Type: AccountTypeSetupToken}, false, "muse-ember", "vertex/muse-ember"},
+		{"legacy SetupToken", codexHTTPLegacy, &Account{Platform: PlatformOpenAI, Type: AccountTypeSetupToken}, false, "muse-ember", "vertex/muse-ember"},
 		{"fixed policy API key", codexHTTPExec, target, false, "muse-ember", "vertex/muse-ember"},
 		{"OpenRouter other model", codexHTTPLegacy, target, false, "openai/gpt-5", "openai/gpt-5"},
 		{"API key other model", codexHTTPLegacy, museEmberTestAccount("http://127.0.0.1:18080/v1"), false, "gpt-5", "vertex/gpt-5"},
@@ -129,6 +131,9 @@ func TestMuseEmberVertexReasoningAfterReplayNormalization(t *testing.T) {
 	other := museEmberTestDecode(t, []byte(`{"input":[{"type":"reasoning","encrypted_content":" ","summary":[]},{"type":"reasoning"},{"type":"reasoning","encrypted_content":null},{"type":"reasoning","encrypted_content":"ok"}]}`))
 	require.True(t, applyOpenAIMuseEmberRequestCompat(other, codexHTTPLegacy, museEmberTestAccount("http://localhost"), false, "muse-ember", "vertex/muse-ember"))
 	require.Equal(t, []any{map[string]any{"type": "reasoning", "encrypted_content": "ok"}}, other["input"])
+	spaced := museEmberTestDecode(t, []byte(`{"input":[{"type":" reasoning ","encrypted_content":"ok"},{"type":" reasoning ","encrypted_content":" "}]}`))
+	require.True(t, minimizeMuseEmberReasoning(spaced))
+	require.Equal(t, []any{map[string]any{"type": "reasoning", "encrypted_content": "ok"}}, spaced["input"])
 }
 
 func TestMuseEmberSixIntegerSchemas(t *testing.T) {
@@ -159,6 +164,11 @@ func TestMuseEmberSixIntegerSchemas(t *testing.T) {
 	require.Equal(t, "integer", gjson.GetBytes(encoded, "input.0.tools.0.parameters.properties.yield_time_ms.type").String())
 	require.Equal(t, "string", gjson.GetBytes(encoded, "input.0.tools.0.parameters.properties.max_output_tokens.type").String())
 	require.False(t, applyOpenAIMuseEmberRequestCompat(body, codexHTTPLegacy, museEmberTestAccount("http://localhost"), false, "muse-ember", "muse-ember"))
+	nested := museEmberTestDecode(t, []byte(`{"input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"multi_agent_v1","tools":[{"type":"function","name":"wait_agent","parameters":{"properties":{"timeout_ms":{"type":"number"}}}}]}]}]}`))
+	require.True(t, normalizeMuseEmberToolSchemas(nested))
+	encoded, err = json.Marshal(nested)
+	require.NoError(t, err)
+	require.Equal(t, "integer", gjson.GetBytes(encoded, "input.0.tools.0.tools.0.parameters.properties.timeout_ms.type").String())
 }
 
 func TestMuseEmberOpenRouterWebSearch(t *testing.T) {
@@ -187,7 +197,15 @@ func TestMuseEmberOpenRouterWebSearch(t *testing.T) {
 	}
 	body := museEmberTestDecode(t, []byte(`{"tools":[{"type":"web_search"}],"input":[{"type":"additional_tools","tools":[{"type":"function","name":"keep"}]}],"parallel_tool_calls":true}`))
 	require.True(t, applyOpenAIMuseEmberRequestCompat(body, codexHTTPLegacy, museEmberTestAccount("https://openrouter.ai"), false, "muse-ember", "muse-ember"))
+	require.NotContains(t, body, "tools")
 	require.Contains(t, body, "parallel_tool_calls")
+	empty := museEmberTestDecode(t, []byte(`{"tools":[{"type":"function","name":"keep"}],"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[]}}`))
+	beforeEmpty, err := json.Marshal(empty)
+	require.NoError(t, err)
+	require.False(t, applyOpenAIMuseEmberRequestCompat(empty, codexHTTPLegacy, museEmberTestAccount("https://openrouter.ai"), false, "muse-ember", "muse-ember"))
+	afterEmpty, err := json.Marshal(empty)
+	require.NoError(t, err)
+	require.Equal(t, beforeEmpty, afterEmpty)
 	local := museEmberTestDecode(t, []byte(`{"tools":[{"type":"web_search"}],"tool_choice":{"type":"web_search"},"include":["web_search_call.action.sources"]}`))
 	before, _ := json.Marshal(local)
 	require.False(t, applyOpenAIMuseEmberRequestCompat(local, codexHTTPLegacy, museEmberTestAccount("http://127.0.0.1:18080/v1"), false, "muse-ember", "vertex/muse-ember"))
@@ -205,4 +223,31 @@ func TestMuseEmberForwardVertexReplay(t *testing.T) {
 	_, err := svc.Forward(context.Background(), c, account, body)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"type":"reasoning","encrypted_content":"cipher"}`, gjson.GetBytes(upstream.lastBody, "input.0").Raw)
+}
+
+func TestMuseEmberForwardOpenRouter(t *testing.T) {
+	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"resp_test","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`))}}
+	svc := newOpenAIImageGenerationControlTestService(upstream)
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "test-client")
+	account := newOpenAIImageGenerationControlTestAccount()
+	account.Credentials["base_url"] = "https://openrouter.ai/api/v1"
+	account.Credentials["model_mapping"] = map[string]any{"muse-ember": "meta/muse-ember:free"}
+	body := []byte(`{"model":"muse-ember","stream":false,"input":[{"type":"message","role":"user","content":"hello"}],"tools":[{"type":"web_search"},{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"yield_time_ms":{"type":"number"}}}}],"tool_choice":{"type":"allowed_tools","tools":[]}}`)
+	_, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.Equal(t, "meta/muse-ember:free", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Len(t, gjson.GetBytes(upstream.lastBody, "tools").Array(), 1)
+	require.Equal(t, "integer", gjson.GetBytes(upstream.lastBody, "tools.0.parameters.properties.yield_time_ms.type").String())
+	require.JSONEq(t, `{"type":"allowed_tools","tools":[]}`, gjson.GetBytes(upstream.lastBody, "tool_choice").Raw)
+}
+
+func TestMuseEmberForwardOAuthPreservesToolBytes(t *testing.T) {
+	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"))}}
+	svc := newOpenAIImageGenerationControlTestService(upstream)
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "test-client")
+	account := &Account{ID: 888, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1, Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"}}
+	body := []byte(`{"model":"muse-ember","stream":false,"input":[{"type":"message","role":"user","content":"hello"}],"tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"yield_time_ms":{"type":"number","maximum":9007199254740993}}}},{"type":"web_search"}]}`)
+	_, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.Equal(t, `[{"name":"exec_command","parameters":{"properties":{"yield_time_ms":{"maximum":9007199254740993,"type":"number"}},"type":"object"},"type":"function"},{"type":"web_search"}]`, gjson.GetBytes(upstream.lastBody, "tools").Raw)
 }
