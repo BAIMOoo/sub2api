@@ -346,6 +346,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	streamOutputAccumulator := apicompat.NewBufferedResponseAccumulator()
 	streamOutputAccumulator.XAIServerSideSearch = account != nil && account.IsGrok()
 	streamDoneItems := newResponsesStreamOutputItems()
+	var emberCompat *emberStream
+	if museEmberResponseScope(codexHTTPPolicyForRequest(c, account), account, originalModel, mappedModel) {
+		emberCompat = newEmberStream()
+	}
 	streamImageOutputs := make([]json.RawMessage, 0, 1)
 	streamSeenImages := make(map[string]struct{})
 	searchCounter := 0
@@ -669,6 +673,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					data = string(correctedData)
 					line = "data: " + data
 					eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
+				}
+			}
+			if emberCompat != nil {
+				normalized := emberCompat.event(dataBytes)
+				if !bytes.Equal(normalized, dataBytes) {
+					dataBytes = normalized
+					data = string(normalized)
+					line = "data: " + data
 				}
 			}
 			if imageOutput, ok := extractImageGenerationOutputFromSSEData(dataBytes, streamSeenImages); ok {
@@ -1798,6 +1810,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		}
 	}
 
+	if museEmberResponseScope(codexHTTPPolicyForRequest(c, account), account, originalModel, mappedModel) {
+		body = emberResponse(body, false, nil)
+	}
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
 	}
@@ -1853,6 +1868,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		// Correct tool calls in final response
 		if !codexHTTPPolicyForRequest(c, account).usesFixedExecContract() {
 			body = s.correctToolCallsInResponseBody(body)
+		}
+		if museEmberResponseScope(codexHTTPPolicyForRequest(c, account), account, originalModel, mappedModel) {
+			body = emberResponse(body, false, nil)
 		}
 		restoredBody, restoreErr := restoreGrokResponsesClientToolPayload(c, body)
 		if restoreErr != nil {
