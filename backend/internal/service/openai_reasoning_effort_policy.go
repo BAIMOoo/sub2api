@@ -849,6 +849,25 @@ func resolveOpenAIGPT63LocalEffortSuffix(ctx context.Context, account *Account, 
 	return evaluateGPT63LocalEffortSuffixWithPolicy(upstreamModel, suffixEffort, maxEffort, mappings, overLimit, hasPolicy)
 }
 
+func hasExplicitOpenAIResponsesReasoningConfig(body []byte) bool {
+	return strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()) != "" ||
+		gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject()
+}
+
+func applyOpenAIWSGPT63LocalEffortSuffix(payload []byte, hooks *OpenAIWSIngressHooks, upstreamModel string, candidates ...string) ([]byte, error) {
+	if openai.GPT63ModelID(upstreamModel) == "" {
+		return payload, nil
+	}
+	if hasExplicitOpenAIResponsesReasoningConfig(payload) {
+		return payload, openai.ValidateGPT61ReasoningEffort(upstreamModel, resolveGPT63LocalEffortSuffix(candidates...))
+	}
+	suffixEffort, err := resolveOpenAIWSGPT63LocalEffortSuffix(hooks, upstreamModel, candidates...)
+	if err != nil || suffixEffort == "" {
+		return payload, err
+	}
+	return sjson.SetBytes(payload, "reasoning.effort", suffixEffort)
+}
+
 func resolveOpenAIWSGPT63LocalEffortSuffix(hooks *OpenAIWSIngressHooks, upstreamModel string, candidates ...string) (string, error) {
 	if openai.GPT63ModelID(upstreamModel) == "" {
 		return "", nil

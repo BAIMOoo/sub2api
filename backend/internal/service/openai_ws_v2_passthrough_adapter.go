@@ -17,6 +17,7 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type openAIWSClientFrameConn struct {
@@ -86,18 +87,33 @@ func (c *openAIWSPolicyEnforcingFrameConn) Close() error {
 	return c.inner.Close()
 }
 
+func normalizeOpenAIWSPassthroughModel(account *Account, original string) string {
+	if account != nil && account.IsOpenAI() && isOfficialOpenAIUpstreamAccount(account) && openai.GPT63ModelID(original) != "" {
+		return NormalizeOpenAICompatRequestedModel(original)
+	}
+	return original
+}
+
+func applyOpenAIWSPassthroughGPT63Controls(payload []byte, account *Account, hooks *OpenAIWSIngressHooks, model string, candidates ...string) ([]byte, error) {
+	if account != nil && account.IsOpenAI() && isOfficialOpenAIUpstreamAccount(account) {
+		next, err := applyOpenAIWSGPT63LocalEffortSuffix(payload, hooks, model, candidates...)
+		if err != nil {
+			return payload, err
+		}
+		payload = next
+	}
+	return enforceOpenAIWSGPT63PersistentCeiling(payload, model, hooks)
+}
+
 // openAIWSPassthroughPolicyModelForFrame returns the model actually forwarded
 // by a passthrough WS frame. Passthrough only replaces authentication, so an
-// account's ordinary model_mapping and Codex aliases must not rewrite it.
+// account's ordinary model_mapping and Codex aliases must not rewrite it,
+// except for resolving local GPT-6.3 effort/compact suffixes on official OpenAI.
 func openAIWSPassthroughPolicyModelForFrame(account *Account, payload []byte) string {
 	if account == nil || len(payload) == 0 {
 		return ""
 	}
-	original := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
-	if original == "" {
-		return ""
-	}
-	return original
+	return normalizeOpenAIWSPassthroughModel(account, strings.TrimSpace(gjson.GetBytes(payload, "model").String()))
 }
 
 // openAIWSPassthroughPolicyModelFromSessionFrame returns the upstream model
@@ -125,11 +141,7 @@ func openAIWSPassthroughPolicyModelFromSessionFrame(account *Account, payload []
 	if frameType != "session.update" {
 		return ""
 	}
-	original := strings.TrimSpace(gjson.GetBytes(payload, "session.model").String())
-	if original == "" {
-		return ""
-	}
-	return original
+	return normalizeOpenAIWSPassthroughModel(account, strings.TrimSpace(gjson.GetBytes(payload, "session.model").String()))
 }
 
 type openAIWSPassthroughUsageMeta struct {
@@ -741,11 +753,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			firstClientMessage = s.ReplaceModelInBody(firstClientMessage, mappedModel)
 		}
 	}
+	preResolvedFirstModel := strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String())
 	capturedSessionModel := openAIWSPassthroughPolicyModelForFrame(account, firstClientMessage)
-	if capturedSessionModel != "" && capturedSessionModel != strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String()) {
+	if capturedSessionModel != "" && capturedSessionModel != preResolvedFirstModel {
 		firstClientMessage = s.ReplaceModelInBody(firstClientMessage, capturedSessionModel)
 	}
-	if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(firstClientMessage, firstNonEmpty(capturedSessionModel, initialRequestModel), hooks); policyErr != nil {
+	if next, policyErr := applyOpenAIWSPassthroughGPT63Controls(firstClientMessage, account, hooks, firstNonEmpty(capturedSessionModel, initialRequestModel), preResolvedFirstModel, initialRequestModel); policyErr != nil {
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
 	} else {
 		firstClientMessage = next
@@ -1081,10 +1094,15 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			// → 不带 model 的 response.create fallback 到 gpt-4o" 的
 			// 绕过路径。这里只看 session.update 事件中的 session.model
 			// 字段，response.create 自己的 model 仍然由其本帧字段决定。
+			usageMeta.updateSessionRequestModel(payload)
 			if updated := openAIWSPassthroughPolicyModelFromSessionFrame(account, payload); updated != "" {
+				if origSessionModel := strings.TrimSpace(gjson.GetBytes(payload, "session.model").String()); updated != origSessionModel {
+					if next, setErr := sjson.SetBytes(payload, "session.model", updated); setErr == nil {
+						payload = next
+					}
+				}
 				capturedSessionModel = updated
 			}
-			usageMeta.updateSessionRequestModel(payload)
 			if requestModelForThisFrame == "" {
 				requestModelForThisFrame = usageMeta.requestModelForFrame(payload)
 			}
@@ -1093,15 +1111,16 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			// session-level model captured from the first frame so the
 			// model whitelist still resolves. An empty model would miss
 			// any whitelist and silently fall back to pass.
+			preResolvedFrameModel := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
 			model := openAIWSPassthroughPolicyModelForFrame(account, payload)
 			if model == "" {
 				model = capturedSessionModel
 			}
-			if isResponseCreate && model != "" && model != strings.TrimSpace(gjson.GetBytes(payload, "model").String()) {
+			if isResponseCreate && model != "" && model != preResolvedFrameModel {
 				payload = s.ReplaceModelInBody(payload, model)
 			}
 			if isResponseCreate {
-				if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(payload, model, hooks); policyErr != nil {
+				if next, policyErr := applyOpenAIWSPassthroughGPT63Controls(payload, account, hooks, model, preResolvedFrameModel, requestModelForThisFrame); policyErr != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
 				} else {
 					payload = next

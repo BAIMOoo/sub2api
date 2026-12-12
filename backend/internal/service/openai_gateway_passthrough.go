@@ -18,6 +18,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -148,6 +149,29 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			body = nextBody
 			upstreamPassthroughModel = compactMappedModel
 			attemptImageIntentInvalidated = true
+		}
+	}
+	if account != nil && account.IsOpenAI() && isOfficialOpenAIUpstreamAccount(account) {
+		if currentModel := firstNonEmpty(strings.TrimSpace(gjson.GetBytes(body, "model").String()), reqModel); openai.GPT63ModelID(currentModel) != "" {
+			resolvedModel := NormalizeOpenAICompatRequestedModel(currentModel)
+			if resolvedModel != "" && resolvedModel != currentModel {
+				nextBody, setErr := sjson.SetBytes(body, "model", resolvedModel)
+				if setErr != nil {
+					return nil, fmt.Errorf("set gpt-6.3 passthrough model: %w", setErr)
+				}
+				body, upstreamPassthroughModel, attemptImageIntentInvalidated = nextBody, resolvedModel, true
+			}
+			derivedEffort, suffixErr := resolveOpenAIHTTPGPT63LocalEffortSuffix(ctx, c, account, body, resolvedModel, currentModel, requestedModel)
+			if suffixErr != nil {
+				return nil, suffixErr
+			}
+			if derivedEffort != "" {
+				nextBody, setErr := sjson.SetBytes(body, "reasoning.effort", derivedEffort)
+				if setErr != nil {
+					return nil, fmt.Errorf("set gpt-6.3 passthrough reasoning effort: %w", setErr)
+				}
+				body, reasoningEffort = nextBody, extractOpenAIReasoningEffortFromBody(nextBody, resolvedModel, requestedModel)
+			}
 		}
 	}
 
@@ -578,13 +602,17 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		usage = &OpenAIUsage{}
 	}
 
+	passthroughBillingModel := ""
+	if openai.GPT63ModelID(upstreamPassthroughModel) != "" {
+		passthroughBillingModel = upstreamPassthroughModel
+	}
 	forwardResult := &OpenAIForwardResult{
 		RequestID:                     resp.Header.Get("x-request-id"),
 		UpstreamHeaders:               resp.Header,
 		ResponseID:                    responseID,
 		Usage:                         *usage,
 		Model:                         reqModel,
-		BillingModel:                  upstreamPassthroughModel,
+		BillingModel:                  passthroughBillingModel,
 		UpstreamModel:                 upstreamPassthroughModel,
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),

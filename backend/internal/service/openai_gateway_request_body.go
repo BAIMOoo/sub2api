@@ -2952,11 +2952,15 @@ func validateGPT61RawEffort(body []byte, model string) error {
 		return nil
 	}
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
-		if err := openai.ValidateGPT61ReasoningEffort(model, gjson.GetBytes(body, path).String()); err != nil {
+		effort := gjson.GetBytes(body, path).String()
+		if path == "reasoning.effort" && isGPT63PersistentEffort(model, effort) {
+			continue
+		}
+		if err := openai.ValidateGPT61ReasoningEffort(model, effort); err != nil {
 			return err
 		}
 	}
-	if cfgEffort := latestTrackedOpenAIConfigurationUpdateEffort(body, model); cfgEffort != "" {
+	if cfgEffort := latestTrackedOpenAIConfigurationUpdateEffort(body, model); cfgEffort != "" && !isGPT63PersistentEffort(model, cfgEffort) {
 		if err := openai.ValidateGPT61ReasoningEffort(model, cfgEffort); err != nil {
 			return err
 		}

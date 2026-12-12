@@ -84,7 +84,25 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// 2. Resolve model mapping (same as ForwardAsChatCompletions)
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
-	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
+	upstreamBody := body
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, upstreamBody); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
+		}
+		return nil, policyErr
+	} else if changed {
+		upstreamBody = cappedBody
+	}
+	if openai.GPT63ModelID(upstreamModel) != "" &&
+		(responsesBodyHasGPT63PersistentConfig(upstreamBody) ||
+			isGPT63PersistentEffort(upstreamModel, gjson.GetBytes(upstreamBody, "reasoning_effort").String()) ||
+			isGPT63PersistentEffort(upstreamModel, gjson.GetBytes(upstreamBody, "reasoning.effort").String())) {
+		err := fmt.Errorf("%s persistent reasoning requires Responses API; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
+		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
+	if err := validateGPT61CompatRequest(upstreamBody, upstreamModel); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
@@ -106,21 +124,11 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		return nil, err
 	}
 	// 3. Rewrite model in body (no protocol conversion)
-	upstreamBody := body
 	if upstreamModel != originalModel {
-		upstreamBody = ReplaceModelInBody(body, upstreamModel)
+		upstreamBody = ReplaceModelInBody(upstreamBody, upstreamModel)
 	}
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(upstreamBody, upstreamModel); normalized {
 		upstreamBody = normalizedBody
-	}
-	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, upstreamBody); policyErr != nil {
-		if IsReasoningEffortPolicyDenied(policyErr) {
-			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
-			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", policyErr.Error())
-		}
-		return nil, policyErr
-	} else if changed {
-		upstreamBody = cappedBody
 	}
 	if openai.GPT63ModelID(upstreamModel) != "" &&
 		strings.TrimSpace(gjson.GetBytes(upstreamBody, "reasoning_effort").String()) == "" &&

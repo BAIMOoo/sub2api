@@ -19,6 +19,27 @@ import (
 	"go.uber.org/zap"
 )
 
+func resolveOpenAIHTTPGPT63LocalEffortSuffix(ctx context.Context, c *gin.Context, account *Account, body []byte, upstreamModel string, candidates ...string) (string, error) {
+	if openai.GPT63ModelID(upstreamModel) == "" {
+		return "", nil
+	}
+	var effort string
+	var err error
+	if hasExplicitOpenAIResponsesReasoningConfig(body) {
+		err = openai.ValidateGPT61ReasoningEffort(upstreamModel, resolveGPT63LocalEffortSuffix(candidates...))
+	} else {
+		effort, err = resolveOpenAIGPT63LocalEffortSuffix(ctx, account, upstreamModel, candidates...)
+	}
+	if err != nil {
+		if IsReasoningEffortPolicyDenied(err) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, err)
+		} else {
+			writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		}
+	}
+	return effort, err
+}
+
 func writeOpenAIResponsesCommittedError(c *gin.Context, statusCode int, errType, message string) {
 	if c == nil {
 		return
@@ -520,25 +541,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Upstream model resolved: %s -> %s (account: %s, type: %s, isCodexCLI: %v)", billingModel, upstreamModel, account.Name, account.Type, isCodexCLI)
 		}
 	}
-	if compactModelApplied && upstreamModel != "" {
+	if compactModelApplied && openai.GPT63ModelID(upstreamModel) != "" {
 		billingModel = upstreamModel
 	}
 	reqModel = billingModel
-	if openai.GPT63ModelID(upstreamModel) != "" &&
-		strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()) == "" &&
-		!gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject() {
-		derivedEffort, suffixErr := resolveOpenAIGPT63LocalEffortSuffix(ctx, account, upstreamModel, billingModel, requestedModel)
-		if suffixErr != nil {
-			if IsReasoningEffortPolicyDenied(suffixErr) {
-				writeOpenAIReasoningEffortPolicyDeniedResponse(c, suffixErr)
-			} else {
-				writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", suffixErr.Error())
-			}
-			return nil, suffixErr
-		}
-		if derivedEffort != "" {
-			markPatchSet("reasoning.effort", derivedEffort)
-		}
+	if derivedEffort, suffixErr := resolveOpenAIHTTPGPT63LocalEffortSuffix(ctx, c, account, body, upstreamModel, billingModel, requestedModel); suffixErr != nil {
+		return nil, suffixErr
+	} else if derivedEffort != "" {
+		markPatchSet("reasoning.effort", derivedEffort)
 	}
 	if strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()) == "minimal" {
 		markPatchSet("reasoning.effort", "none")
@@ -1350,7 +1360,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				requestView = newOpenAIRequestView(body)
 				reqBody = nil
 				upstreamModel = fallbackModel
-				billingModel = fallbackModel
+				if openai.GPT63ModelID(fallbackModel) != "" {
+					billingModel = fallbackModel
+				}
 				reasoningEffort = extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
 				reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 				reasoningEffortValue = optionalStringValue(reasoningEffort)
@@ -1445,7 +1457,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						requestView = newOpenAIRequestView(body)
 						reqBody = nil
 						upstreamModel = fallbackModel
-						billingModel = fallbackModel
+						if openai.GPT63ModelID(fallbackModel) != "" {
+							billingModel = fallbackModel
+						}
 						reasoningEffort = extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
 						reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 						reasoningEffortValue = optionalStringValue(reasoningEffort)
@@ -1516,7 +1530,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						requestView = newOpenAIRequestView(body)
 						reqBody = nil
 						upstreamModel = fallbackModel
-						billingModel = fallbackModel
+						if openai.GPT63ModelID(fallbackModel) != "" {
+							billingModel = fallbackModel
+						}
 						reasoningEffort = extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
 						reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 						reasoningEffortValue = optionalStringValue(reasoningEffort)

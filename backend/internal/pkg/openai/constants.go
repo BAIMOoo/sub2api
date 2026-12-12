@@ -377,16 +377,21 @@ func ValidateGPT61ReasoningEffort(model, effort string) error {
 	return ValidateGPT61TerraReasoningEffort(model, effort)
 }
 
-// ValidateGPT63ReasoningEffort rejects unsupported reasoning effort values on
-// GPT-6.3 ("none", "minimal", and Codex CLI UI aliases "ultra", "persistent").
+// ValidateGPT63ReasoningEffort enforces GPT-6.3 Astra's published five-level
+// reasoning effort scale (low, medium, high, xhigh, max). Codex CLI's Responses
+// Persistent wire value ("disabled") is permitted only on Responses
+// Persistent-aware paths.
 func ValidateGPT63ReasoningEffort(model, effort string) error {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "none", "minimal", "ultra", "persistent":
-		if base := GPT63ModelID(model); base != "" {
-			return fmt.Errorf("%s does not support reasoning effort %q; use low, medium, high, xhigh or max", base, effort)
-		}
+	base := GPT63ModelID(model)
+	if base == "" {
+		return nil
 	}
-	return nil
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "", "low", "medium", "high", "xhigh", "max":
+		return nil
+	default:
+		return fmt.Errorf("%s does not support reasoning effort %q; use low, medium, high, xhigh or max", base, effort)
+	}
 }
 
 // ValidateGPT62ReasoningEffort rejects disabled and minimal reasoning on GPT-6.2.
