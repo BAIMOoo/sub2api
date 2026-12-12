@@ -325,6 +325,16 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	if isOpenAIRequestBodyTooLargeError(statusCode, upstreamMsg, upstreamBody) {
 		return true
 	}
+	// Codex OAuth client-version mismatch and plan-gated 400s require request
+	// transport and model context so fixed direct HTTP version-lag protection
+	// can surface 400 without failover/cooldown while genuine plan-gated 400s
+	// still apply their 30-minute per-model cooldown and fail over via the
+	// downstream handlers.
+	if isOpenAIOAuthAccount(account) &&
+		(isOpenAICodexClientVersionMismatchError(statusCode, upstreamBody) ||
+			isOpenAICodexPlanGatedModelError(statusCode, upstreamBody)) {
+		return false
+	}
 	// A missing model is account/provider availability, not a malformed client
 	// request. Keep this unconditional exception inside the OpenAI-compatible
 	// gateway and require an eligible account so Anthropic/Gemini paths retain
@@ -736,7 +746,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		reqModel, _, _ = extractOpenAIRequestMetaFromBody(requestBody)
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(codexHTTPPolicyForRequest(c, account).withEgressErrorContext(ctx), account, resp.StatusCode, resp.Header, body, reqModel)
+	shouldDisable := s.handleOpenAIAccountUpstreamError(withCodexFixedHTTPEgressContextForGin(c, account, ctx), account, resp.StatusCode, resp.Header, body, reqModel)
 	kind := "http_error"
 	if shouldDisable {
 		kind = "failover"
@@ -757,6 +767,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
+			ResponseHeaders:        resp.Header.Clone(),
 			RetryableOnSameAccount: false,
 		}
 	}
@@ -933,8 +944,12 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	if len(requestedModel) > 0 {
 		modelForCooldown = requestedModel[0]
 	}
+	reqCtx := context.Background()
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
 	shouldDisable := s.handleOpenAIAccountUpstreamError(
-		codexHTTPPolicyForRequest(c, account).withEgressErrorContext(c.Request.Context()), account, resp.StatusCode, resp.Header, body, modelForCooldown,
+		withCodexFixedHTTPEgressContextForGin(c, account, reqCtx), account, resp.StatusCode, resp.Header, body, modelForCooldown,
 	)
 	kind := "http_error"
 	if shouldDisable {
@@ -956,6 +971,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
+			ResponseHeaders:        resp.Header.Clone(),
 			RetryableOnSameAccount: false,
 		}
 	}

@@ -705,30 +705,59 @@ func TestCodexHTTPRejectsUnsupportedNonGenerationFieldInsteadOfDeletingIt(t *tes
 		},
 		{
 			name:      "chat_style_stream_options",
-			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}`,
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"medium","summary":"auto"},"stream_options":{"include_usage":true}}`,
 			wantParam: "request.stream_options",
 		},
 		{
 			name:      "non_object_stream_options",
-			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"stream_options":"invalid"}`,
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"medium","summary":"auto"},"stream_options":"invalid"}`,
+			wantParam: "request.stream_options",
+		},
+		{
+			name:      "empty_object_stream_options",
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"medium","summary":"auto"},"stream_options":{}}`,
+			wantParam: "request.stream_options",
+		},
+		{
+			name:      "unknown_stream_options_delivery_enum",
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"medium","summary":"auto"},"stream_options":{"reasoning_summary_delivery":"unknown_mode"}}`,
+			wantParam: "request.stream_options",
+		},
+		{
+			name:      "stream_options_with_extra_unsupported_key",
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"medium","summary":"auto"},"stream_options":{"reasoning_summary_delivery":"sequential_cutoff","include_usage":true}}`,
+			wantParam: "request.stream_options",
+		},
+		{
+			name:      "stream_options_without_reasoning_summary",
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"medium"},"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"}}`,
+			wantParam: "request.stream_options",
+		},
+		{
+			name:      "stream_options_with_reasoning_summary_none",
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"medium","summary":"none"},"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"}}`,
 			wantParam: "request.stream_options",
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(recorder)
-			body := []byte(tc.body)
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
-			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
-			upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
-			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+		for _, passthrough := range []bool{false, true} {
+			t.Run(tc.name+"/passthrough="+boolString(passthrough), func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				body := []byte(tc.body)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+				account := codexBodyEncodingTestAccount(2007)
+				account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 
-			_, err := svc.Forward(context.Background(), c, codexBodyEncodingTestAccount(2007), body)
-			require.Error(t, err)
-			require.Nil(t, upstream.lastReq)
-			require.Equal(t, http.StatusBadRequest, recorder.Code)
-			require.Equal(t, tc.wantParam, gjson.GetBytes(recorder.Body.Bytes(), "error.param").String())
-		})
+				_, err := svc.Forward(context.Background(), c, account, body)
+				require.Error(t, err)
+				require.Nil(t, upstream.lastReq)
+				require.Equal(t, http.StatusBadRequest, recorder.Code)
+				require.Equal(t, tc.wantParam, gjson.GetBytes(recorder.Body.Bytes(), "error.param").String())
+			})
+		}
 	}
 }
 

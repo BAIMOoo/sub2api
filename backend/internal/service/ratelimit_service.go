@@ -301,6 +301,9 @@ const (
 // 自定义错误码开启时覆盖后续所有逻辑（包括临时不可调度）。
 func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) ErrorPolicyResult {
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
+	if matchCodexClientVersion400Protection(ctx, account, statusCode, responseBody, tempUnschedulableModel(ctx, requestedModel)) {
+		return ErrorPolicyNone
+	}
 	if account.IsCustomErrorCodesEnabled() {
 		if account.ShouldHandleErrorCode(statusCode) {
 			return ErrorPolicyMatched
@@ -335,6 +338,9 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	// Team 联动熔断必须先于池模式/自定义错误码/临时不可调度的各类早退；
 	// 同请求内与 fastpath 调用点的重复触发由方法内去重吸收。
 	s.maybeHandleOpenAITeamLinkedError(ctx, account, statusCode, responseBody)
+	if shouldSkipCodexClientVersion400Protection(ctx, account, statusCode, responseBody, tempUnschedulableModel(ctx, requestedModel)) {
+		return false
+	}
 	customErrorCodesEnabled := account.IsCustomErrorCodesEnabled()
 
 	// 池模式默认不标记本地账号状态；但管理员显式配置的临时不可调度规则优先。
@@ -361,10 +367,6 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			return true
 		}
 		s.handle529(ctx, account)
-		return false
-	}
-
-	if shouldSkipCodexClientVersion400Protection(ctx, account, statusCode, responseBody, firstRequestedModel(requestedModel)) {
 		return false
 	}
 
@@ -2438,13 +2440,16 @@ func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account 
 	if account == nil {
 		return false
 	}
+	ctx = withTempUnschedulableModel(ctx, requestedModel)
+	if shouldSkipCodexClientVersion400Protection(ctx, account, statusCode, responseBody, tempUnschedulableModel(ctx, requestedModel)) {
+		return false
+	}
 	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
 		return false
 	}
 	if !account.ShouldHandleErrorCode(statusCode) {
 		return false
 	}
-	ctx = withTempUnschedulableModel(ctx, requestedModel)
 	return s.tryTempUnschedulable(ctx, account, statusCode, responseBody, firstRequestedModel(requestedModel))
 }
 

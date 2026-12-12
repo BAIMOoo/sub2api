@@ -142,19 +142,45 @@ func (c *httpCapture) capture() error {
 	checks := map[string]bool{}
 	formats := map[string]string{}
 	for _, name := range []string{"session-id", "thread-id", "x-codex-window-id", "x-codex-installation-id"} {
-		if value := c.request.Header.Get(name); value != "" {
+		if value := strings.TrimSpace(c.request.Header.Get(name)); value != "" {
 			formats[name] = identityFormat(value)
 		}
 	}
+	installHeader := strings.TrimSpace(c.request.Header.Get("x-codex-installation-id"))
+	hasHeaderTurn := len(c.request.Header.Values("x-codex-turn-metadata")) > 0
+	turnMetaHeader := strings.TrimSpace(c.request.Header.Get("x-codex-turn-metadata"))
 	if obj, ok := body.(map[string]any); ok {
 		cache, cacheOK := obj["prompt_cache_key"].(string)
 		checks["session_matches_cache"] = cacheOK && cache != "" && c.request.Header.Get("session-id") == cache
-		if meta, ok := obj["client_metadata"].(map[string]any); ok {
+		meta, hasMeta := obj["client_metadata"].(map[string]any)
+		if hasMeta {
 			checks["metadata_session_matches"] = meta["session_id"] == cache && cache != ""
 			checks["metadata_thread_matches"] = meta["thread_id"] == c.request.Header.Get("thread-id")
 			checks["window_matches"] = meta["x-codex-window-id"] == c.request.Header.Get("x-codex-window-id")
-			if installHeader := c.request.Header.Get("x-codex-installation-id"); installHeader != "" {
-				checks["metadata_installation_matches"] = meta["x-codex-installation-id"] == installHeader
+		}
+		if installHeader != "" {
+			metaInstall := ""
+			if hasMeta {
+				metaInstall, _ = meta["x-codex-installation-id"].(string)
+			}
+			checks["metadata_installation_matches"] = hasMeta && metaInstall == installHeader
+			bodyTurnVal, hasBodyTurn := any(nil), false
+			if hasMeta {
+				bodyTurnVal, hasBodyTurn = meta["x-codex-turn-metadata"]
+			}
+			if hasHeaderTurn || hasBodyTurn {
+				headerOK := true
+				if hasHeaderTurn {
+					id, ok := turnMetadataInstallationID(turnMetaHeader)
+					headerOK = ok && id == installHeader
+				}
+				bodyOK := true
+				if hasBodyTurn {
+					rawTurn, isStr := bodyTurnVal.(string)
+					id, ok := turnMetadataInstallationID(rawTurn)
+					bodyOK = isStr && ok && id == installHeader
+				}
+				checks["turn_metadata_installation_matches"] = headerOK && bodyOK
 			}
 		}
 	}
@@ -168,6 +194,22 @@ func (c *httpCapture) capture() error {
 		payload["user_agent_contract"] = uaContract
 	}
 	return c.probe.Emit("http", payload)
+}
+
+func turnMetadataInstallationID(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return "", false
+	}
+	id, ok := parsed["installation_id"].(string)
+	if !ok || id == "" {
+		return "", false
+	}
+	return id, true
 }
 
 func (c *httpCapture) Close() error {

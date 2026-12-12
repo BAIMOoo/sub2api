@@ -497,7 +497,25 @@ func restoreCodexStandardTools(request map[string]any) error {
 	return nil
 }
 
-func validateCodexHTTPStreamOptions(raw any) error {
+const codexExecHTTPReasoningSummaryDelivery = "sequential_cutoff"
+
+func codexHTTPReasoningSummaryEnabled(request map[string]any) bool {
+	if request == nil {
+		return false
+	}
+	reasoning, ok := request["reasoning"].(map[string]any)
+	if !ok || reasoning == nil {
+		return false
+	}
+	summary, ok := reasoning["summary"].(string)
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(summary)
+	return trimmed != "" && !strings.EqualFold(trimmed, "none")
+}
+
+func validateCodexHTTPStreamOptions(request map[string]any, raw any) error {
 	options, ok := raw.(map[string]any)
 	if !ok || options == nil {
 		return newOpenAIResponsesLiteValidationError(
@@ -505,14 +523,20 @@ func validateCodexHTTPStreamOptions(raw any) error {
 			"stream_options must be an object for the fixed Codex HTTP contract",
 		)
 	}
+	if len(options) == 0 {
+		return newOpenAIResponsesLiteValidationError(
+			"request.stream_options",
+			"stream_options must specify reasoning_summary_delivery for the fixed Codex HTTP contract",
+		)
+	}
 	for key, val := range options {
 		switch key {
 		case "reasoning_summary_delivery":
 			text, ok := val.(string)
-			if !ok || strings.TrimSpace(text) == "" {
+			if !ok || text != codexExecHTTPReasoningSummaryDelivery {
 				return newOpenAIResponsesLiteValidationError(
-					"request.stream_options.reasoning_summary_delivery",
-					"stream_options.reasoning_summary_delivery must be a non-empty string",
+					"request.stream_options",
+					"stream_options.reasoning_summary_delivery only supports sequential_cutoff under the fixed Codex 0.177.3 HTTP contract",
 				)
 			}
 		default:
@@ -522,12 +546,18 @@ func validateCodexHTTPStreamOptions(raw any) error {
 			)
 		}
 	}
+	if !codexHTTPReasoningSummaryEnabled(request) {
+		return newOpenAIResponsesLiteValidationError(
+			"request.stream_options",
+			"stream_options.reasoning_summary_delivery requires reasoning.summary to be enabled under the fixed Codex 0.177.3 HTTP contract",
+		)
+	}
 	return nil
 }
 
 func restoreAndValidateCodexHTTPStreamOptions(c *gin.Context, request map[string]any) error {
 	if streamOptions, exists := request["stream_options"]; exists {
-		return validateCodexHTTPStreamOptions(streamOptions)
+		return validateCodexHTTPStreamOptions(request, streamOptions)
 	}
 	if c == nil {
 		return nil
@@ -547,7 +577,7 @@ func restoreAndValidateCodexHTTPStreamOptions(c *gin.Context, request map[string
 			"stream_options must be an object for the fixed Codex HTTP contract",
 		)
 	}
-	if err := validateCodexHTTPStreamOptions(restored); err != nil {
+	if err := validateCodexHTTPStreamOptions(request, restored); err != nil {
 		return err
 	}
 	request["stream_options"] = restored

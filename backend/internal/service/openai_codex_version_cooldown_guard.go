@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
@@ -20,6 +21,10 @@ var codexPinnedEgressVersion = func() string {
 }
 
 type codexFixedHTTPEgressCtxKey struct{}
+
+type codexFixedHTTPEgressModelCtxKey struct{}
+
+const codexHTTPVersionGuardModelKey = "codex_http_version_guard_model"
 
 func withCodexFixedHTTPEgress(ctx context.Context) context.Context {
 	if ctx == nil {
@@ -36,11 +41,42 @@ func codexFixedHTTPEgressFromContext(ctx context.Context) bool {
 	return fixed
 }
 
+func withCodexFixedHTTPEgressModel(ctx context.Context, model string) context.Context {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, codexFixedHTTPEgressModelCtxKey{}, model)
+}
+
+func codexFixedHTTPEgressModelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	model, _ := ctx.Value(codexFixedHTTPEgressModelCtxKey{}).(string)
+	return strings.TrimSpace(model)
+}
+
 func (policy codexHTTPPolicy) withEgressErrorContext(ctx context.Context) context.Context {
 	if !policy.usesFixedExecContract() {
 		return ctx
 	}
 	return withCodexFixedHTTPEgress(ctx)
+}
+
+func withCodexFixedHTTPEgressContextForGin(c *gin.Context, account *Account, ctx context.Context) context.Context {
+	egressCtx := codexHTTPPolicyForRequest(c, account).withEgressErrorContext(ctx)
+	if c != nil {
+		if model := strings.TrimSpace(c.GetString(codexHTTPVersionGuardModelKey)); model != "" {
+			egressCtx = withCodexFixedHTTPEgressModel(egressCtx, model)
+		} else if opsModel := strings.TrimSpace(c.GetString(OpsUpstreamModelKey)); opsModel != "" {
+			egressCtx = withCodexFixedHTTPEgressModel(egressCtx, opsModel)
+		}
+	}
+	return egressCtx
 }
 
 var openAICodexClientVersionMismatchExactPhrases = []string{
@@ -227,11 +263,14 @@ func stripTrailingCodexVersionLookupSuffix(model string) (string, bool) {
 // codexModelMinimalClientVersion returns the highest known Model Minimal Client
 // Version for the requested or mapped model across account-synced metadata and
 // bundled Codex model descriptors, along with its source label.
-func codexModelMinimalClientVersion(account *Account, requestedModel, modelKey string) (version, source string) {
+func codexModelMinimalClientVersion(account *Account, requestedModel, modelKey string, extraModels ...string) (version, source string) {
 	seen := make(map[string]struct{}, 8)
 	candidates := make([]string, 0, 8)
 	candidates = appendCodexModelLookupCandidates(candidates, seen, requestedModel)
 	candidates = appendCodexModelLookupCandidates(candidates, seen, modelKey)
+	for _, extra := range extraModels {
+		candidates = appendCodexModelLookupCandidates(candidates, seen, extra)
+	}
 
 	for _, model := range candidates {
 		if v := codexAccountMetadataMinimalClientVersion(account, model); v != "" {
@@ -253,27 +292,40 @@ func codexModelMinimalClientVersion(account *Account, requestedModel, modelKey s
 // account-synced or bundled metadata already declares a higher Model Minimal
 // Client Version than the gateway's Pinned Egress Version.
 func shouldSkipCodexFixedHTTPVersionLagCooldown(ctx context.Context, account *Account, requestedModel, modelKey string) bool {
+	return evaluateCodexFixedHTTPVersionLagCooldown(ctx, account, requestedModel, modelKey, true)
+}
+
+func evaluateCodexFixedHTTPVersionLagCooldown(ctx context.Context, account *Account, requestedModel, modelKey string, emitLog bool) bool {
 	if !codexFixedHTTPEgressFromContext(ctx) {
 		return false
 	}
 	pinned := codexPinnedEgressVersion()
-	minVersion, source := codexModelMinimalClientVersion(account, requestedModel, modelKey)
+	minVersion, source := codexModelMinimalClientVersion(account, requestedModel, modelKey, codexFixedHTTPEgressModelFromContext(ctx))
 	if !codexVersionLagsRequirement(pinned, minVersion) {
 		return false
 	}
-	var accountID int64
-	if account != nil {
-		accountID = account.ID
+	if emitLog {
+		var accountID int64
+		if account != nil {
+			accountID = account.ID
+		}
+		slog.Warn("codex_fixed_http_client_version_lag_cooldown_skipped",
+			"account_id", accountID,
+			"requested_model", strings.TrimSpace(requestedModel),
+			"model_key", modelKey,
+			"pinned_egress_version", pinned,
+			"minimal_client_version", minVersion,
+			"source", source,
+		)
 	}
-	slog.Warn("codex_fixed_http_client_version_lag_cooldown_skipped",
-		"account_id", accountID,
-		"requested_model", strings.TrimSpace(requestedModel),
-		"model_key", modelKey,
-		"pinned_egress_version", pinned,
-		"minimal_client_version", minVersion,
-		"source", source,
-	)
 	return true
+}
+
+// matchCodexClientVersion400Protection evaluates whether an upstream HTTP 400
+// matches Guard 1 (explicit client-version mismatch) or Guard 2 (fixed direct
+// HTTP version-lag plan-gated error) without emitting a structured warning log.
+func matchCodexClientVersion400Protection(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel string) bool {
+	return evaluateCodexClientVersion400Protection(ctx, account, statusCode, responseBody, requestedModel, false)
 }
 
 // shouldSkipCodexClientVersion400Protection reports whether an upstream HTTP 400
@@ -282,16 +334,22 @@ func shouldSkipCodexFixedHTTPVersionLagCooldown(ctx context.Context, account *Ac
 // straight through to the caller without model cooldown, temp-unschedulable
 // rules, or account failover.
 func shouldSkipCodexClientVersion400Protection(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel string) bool {
+	return evaluateCodexClientVersion400Protection(ctx, account, statusCode, responseBody, requestedModel, true)
+}
+
+func evaluateCodexClientVersion400Protection(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel string, emitLog bool) bool {
 	if account == nil || statusCode != http.StatusBadRequest || !isOpenAIOAuthAccount(account) {
 		return false
 	}
 	if isOpenAICodexClientVersionMismatchError(statusCode, responseBody) {
-		slog.Warn("codex_client_version_mismatch_cooldown_skipped",
-			"account_id", account.ID,
-			"requested_model", strings.TrimSpace(requestedModel),
-			"status_code", statusCode,
-			"pinned_egress_version", codexPinnedEgressVersion(),
-		)
+		if emitLog {
+			slog.Warn("codex_client_version_mismatch_cooldown_skipped",
+				"account_id", account.ID,
+				"requested_model", strings.TrimSpace(requestedModel),
+				"status_code", statusCode,
+				"pinned_egress_version", codexPinnedEgressVersion(),
+			)
+		}
 		return true
 	}
 	if !isOpenAICodexPlanGatedModelError(statusCode, responseBody) {
@@ -301,5 +359,5 @@ func shouldSkipCodexClientVersion400Protection(ctx context.Context, account *Acc
 	if modelKey == "" {
 		modelKey = strings.TrimSpace(requestedModel)
 	}
-	return shouldSkipCodexFixedHTTPVersionLagCooldown(ctx, account, requestedModel, modelKey)
+	return evaluateCodexFixedHTTPVersionLagCooldown(ctx, account, requestedModel, modelKey, emitLog)
 }

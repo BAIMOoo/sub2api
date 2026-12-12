@@ -62,8 +62,9 @@ func testProbe(t *testing.T, limit int) (context.Context, Config) {
 
 func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 	ctx, cfg := testProbe(t, 1)
-	body := `{"input":"private prompt","prompt_cache_key":"session","client_metadata":{"session_id":"session","thread_id":"thread","x-codex-window-id":"window","x-codex-installation-id":"47143ab4-9c0e-46e5-861e-78e5d405d398"},"unknown_field":"must remain visible"}`
-	head := fmt.Sprintf("POST /backend-api/codex/responses HTTP/1.1\r\nversion: 0.177.3\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nauthorization: Bearer NEVER_SAVE_ME\r\ncookie: secret-cookie\r\nx-codex-installation-id: 47143ab4-9c0e-46e5-861e-78e5d405d398\r\nsession-id: session\r\nthread-id: thread\r\nx-codex-window-id: window\r\nhost: chatgpt.com\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n", len(body))
+	turnMeta := `{"installation_id":"47143ab4-9c0e-46e5-861e-78e5d405d398","session_id":"session","sandbox":"seccomp"}`
+	body := `{"input":"private prompt","prompt_cache_key":"session","client_metadata":{"session_id":"session","thread_id":"thread","x-codex-window-id":"window","x-codex-installation-id":"47143ab4-9c0e-46e5-861e-78e5d405d398","x-codex-turn-metadata":"{\"installation_id\":\"47143ab4-9c0e-46e5-861e-78e5d405d398\",\"session_id\":\"session\",\"sandbox\":\"seccomp\"}"},"unknown_field":"must remain visible"}`
+	head := fmt.Sprintf("POST /backend-api/codex/responses HTTP/1.1\r\nversion: 0.177.3\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nauthorization: Bearer NEVER_SAVE_ME\r\ncookie: secret-cookie\r\nx-codex-turn-metadata: %s\r\nx-codex-installation-id: 47143ab4-9c0e-46e5-861e-78e5d405d398\r\nsession-id: session\r\nthread-id: thread\r\nx-codex-window-id: window\r\nhost: chatgpt.com\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n", turnMeta, len(body))
 	dst := &memoryConn{}
 	conn := WrapHTTP(ctx, dst)
 	wire := head + body
@@ -85,7 +86,7 @@ func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 		t.Fatalf("evidence files: %v", files)
 	}
 	raw, _ := os.ReadFile(files[0])
-	for _, secret := range []string{"NEVER_SAVE_ME", "secret-cookie", "private prompt", "must remain visible"} {
+	for _, secret := range []string{"NEVER_SAVE_ME", "secret-cookie", "private prompt", "must remain visible", "seccomp"} {
 		if bytes.Contains(raw, []byte(secret)) {
 			t.Fatalf("persisted %s", secret)
 		}
@@ -101,8 +102,9 @@ func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 		t.Fatal("persisted raw x-codex-installation-id")
 	}
 	if !bytes.Contains(raw, []byte(`"x-codex-installation-id":"uuid"`)) ||
-		!bytes.Contains(raw, []byte(`"metadata_installation_matches":true`)) {
-		t.Fatal("missing x-codex-installation-id format or metadata parity check")
+		!bytes.Contains(raw, []byte(`"metadata_installation_matches":true`)) ||
+		!bytes.Contains(raw, []byte(`"turn_metadata_installation_matches":true`)) {
+		t.Fatal("missing x-codex-installation-id format or three-way parity checks")
 	}
 	// Simulate process-local counters being lost on restart.
 	p := FromContext(ctx)
@@ -113,6 +115,124 @@ func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 	}
 	if other.Len() != 0 {
 		t.Fatal("over-budget bytes reached upstream")
+	}
+}
+
+func TestProbeInstallationIDThreeWayParityAndFormat(t *testing.T) {
+	const (
+		installA = "47143ab4-9c0e-46e5-861e-78e5d405d398"
+		installB = "99999999-9999-4999-8999-999999999999"
+		hex32ID  = "47143ab49c0e46e5861e78e5d405d398"
+	)
+
+	cases := []struct {
+		name           string
+		headerInstall  string
+		metaInstall    string
+		headerTurnJSON string
+		bodyTurnJSON   string
+		wantFormat     string
+		wantMetaMatch  bool
+		wantTurnMatch  bool
+		mustNotContain []string
+	}{
+		{
+			name:           "turn_metadata_mismatch_both",
+			headerInstall:  installA,
+			metaInstall:    installA,
+			headerTurnJSON: fmt.Sprintf(`{"installation_id":%q}`, installB),
+			bodyTurnJSON:   fmt.Sprintf(`{"installation_id":%q}`, installB),
+			wantFormat:     "uuid",
+			wantMetaMatch:  true,
+			wantTurnMatch:  false,
+			mustNotContain: []string{installA, installB},
+		},
+		{
+			name:           "turn_metadata_mismatch_body_only",
+			headerInstall:  installA,
+			metaInstall:    installA,
+			headerTurnJSON: fmt.Sprintf(`{"installation_id":%q}`, installA),
+			bodyTurnJSON:   fmt.Sprintf(`{"installation_id":%q}`, installB),
+			wantFormat:     "uuid",
+			wantMetaMatch:  true,
+			wantTurnMatch:  false,
+			mustNotContain: []string{installA, installB},
+		},
+		{
+			name:           "turn_metadata_mismatch_header_only",
+			headerInstall:  installA,
+			metaInstall:    installA,
+			headerTurnJSON: fmt.Sprintf(`{"installation_id":%q}`, installB),
+			bodyTurnJSON:   fmt.Sprintf(`{"installation_id":%q}`, installA),
+			wantFormat:     "uuid",
+			wantMetaMatch:  true,
+			wantTurnMatch:  false,
+			mustNotContain: []string{installA, installB},
+		},
+		{
+			name:           "hex32_reported_distinct_from_uuid",
+			headerInstall:  hex32ID,
+			metaInstall:    hex32ID,
+			headerTurnJSON: fmt.Sprintf(`{"installation_id":%q}`, hex32ID),
+			bodyTurnJSON:   fmt.Sprintf(`{"installation_id":%q}`, hex32ID),
+			wantFormat:     "hex32",
+			wantMetaMatch:  true,
+			wantTurnMatch:  true,
+			mustNotContain: []string{hex32ID},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cfg := testProbe(t, 1)
+			payload, err := json.Marshal(map[string]any{
+				"prompt_cache_key": "01a26914-ee30-72f3-aa12-916b15010a11",
+				"client_metadata": map[string]any{
+					"session_id":              "01a26914-ee30-72f3-aa12-916b15010a11",
+					"x-codex-installation-id": tc.metaInstall,
+					"x-codex-turn-metadata":   tc.bodyTurnJSON,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := fmt.Sprintf("POST /backend-api/codex/responses HTTP/1.1\r\nversion: 0.177.3\r\nx-codex-turn-metadata: %s\r\nx-codex-installation-id: %s\r\nsession-id: 01a26914-ee30-72f3-aa12-916b15010a11\r\nhost: chatgpt.com\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n", tc.headerTurnJSON, tc.headerInstall, len(payload))
+			dst := &memoryConn{}
+			conn := WrapHTTP(ctx, dst)
+			if _, err := conn.Write(append([]byte(head), payload...)); err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.Close()
+
+			files, _ := filepath.Glob(filepath.Join(cfg.OutputDir, "*", "*-http-*.json"))
+			if len(files) != 1 {
+				t.Fatalf("evidence files: %v", files)
+			}
+			raw, _ := os.ReadFile(files[0])
+			for _, secret := range tc.mustNotContain {
+				if bytes.Contains(raw, []byte(secret)) {
+					t.Fatalf("persisted raw installation id %s", secret)
+				}
+			}
+			var record struct {
+				Data struct {
+					IdentityChecks  map[string]bool   `json:"identity_checks"`
+					IdentityFormats map[string]string `json:"identity_formats"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(raw, &record); err != nil {
+				t.Fatal(err)
+			}
+			if got := record.Data.IdentityFormats["x-codex-installation-id"]; got != tc.wantFormat {
+				t.Fatalf("format = %q, want %q", got, tc.wantFormat)
+			}
+			if got := record.Data.IdentityChecks["metadata_installation_matches"]; got != tc.wantMetaMatch {
+				t.Fatalf("metadata_installation_matches = %v, want %v", got, tc.wantMetaMatch)
+			}
+			if got := record.Data.IdentityChecks["turn_metadata_installation_matches"]; got != tc.wantTurnMatch {
+				t.Fatalf("turn_metadata_installation_matches = %v, want %v", got, tc.wantTurnMatch)
+			}
+		})
 	}
 }
 

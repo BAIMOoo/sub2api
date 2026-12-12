@@ -140,6 +140,28 @@ def input_structure(body):
     return result
 
 
+def _turn_metadata_installation_id(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    value = parsed.get('installation_id')
+    return value if isinstance(value, str) and value else None
+
+
+def _parse_version_tuple(version):
+    if not isinstance(version, str):
+        return None
+    match = re.fullmatch(r'([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[A-Za-z0-9.]+)?', version.strip())
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
 def http_evidence(secret, method, path, pairs, body, wire_size, source):
     headers = {}
     plain = {k.lower(): v.strip() for k, v in pairs}
@@ -147,18 +169,27 @@ def http_evidence(secret, method, path, pairs, body, wire_size, source):
         headers[k] = '<redacted>' if k in SECRET_HEADERS else v if k in PUBLIC_HEADERS else opaque(secret, v)
     checks = {}
     formats = {}
+    install_header = plain.get('x-codex-installation-id', '')
+    has_header_turn = 'x-codex-turn-metadata' in plain
+    turn_meta_header = plain.get('x-codex-turn-metadata', '')
     if isinstance(body, dict):
         cache = body.get('prompt_cache_key')
         checks['session_matches_cache'] = bool(cache) and plain.get('session-id') == cache
         meta = body.get('client_metadata')
-        if isinstance(meta, dict):
+        has_meta = isinstance(meta, dict)
+        if has_meta:
             checks['metadata_session_matches'] = bool(cache) and meta.get('session_id') == cache
             checks['metadata_thread_matches'] = meta.get('thread_id') == plain.get('thread-id')
             checks['window_matches'] = meta.get('x-codex-window-id') == plain.get('x-codex-window-id')
-            if 'x-codex-installation-id' in plain:
-                checks['metadata_installation_matches'] = meta.get('x-codex-installation-id') == plain.get('x-codex-installation-id')
+        if install_header:
+            checks['metadata_installation_matches'] = has_meta and meta.get('x-codex-installation-id') == install_header
+            has_body_turn = has_meta and 'x-codex-turn-metadata' in meta
+            if has_header_turn or has_body_turn:
+                header_ok = (not has_header_turn) or (_turn_metadata_installation_id(turn_meta_header) == install_header)
+                body_ok = (not has_body_turn) or (_turn_metadata_installation_id(meta.get('x-codex-turn-metadata')) == install_header)
+                checks['turn_metadata_installation_matches'] = header_ok and body_ok
     for key in ('session-id', 'thread-id', 'x-codex-window-id', 'x-codex-installation-id'):
-        if key in plain:
+        if key in plain and plain[key]:
             formats[key] = identity_format(plain[key])
     evidence = {'method': method, 'path': path, 'header_order': [k for k, _ in pairs],
                 'headers': headers, 'wire_body_bytes': wire_size, 'body': sanitize(secret, body),
@@ -298,18 +329,99 @@ def compare_replay(native, gateway):
         return {'status': 'unverified', 'reason': 'missing_http_evidence'}
     body_records = difference_records(normalized_body(native['body']), normalized_body(gateway['body']))
     body = [record['path'] for record in body_records]
-    identity = [k for k, v in gateway.get('identity_checks', {}).items() if not v]
-    formats = gateway.get('identity_formats', {})
-    if not formats:
-        identity.append('missing_identity_formats')
+    native_headers = native.get('headers') if isinstance(native.get('headers'), dict) else {}
+    gateway_headers = gateway.get('headers') if isinstance(gateway.get('headers'), dict) else {}
+    native_body = native.get('body') if isinstance(native.get('body'), dict) else {}
+    gateway_body = gateway.get('body') if isinstance(gateway.get('body'), dict) else {}
+    native_meta = native_body.get('client_metadata') if isinstance(native_body.get('client_metadata'), dict) else {}
+    gateway_meta = gateway_body.get('client_metadata') if isinstance(gateway_body.get('client_metadata'), dict) else {}
+    native_checks = native.get('identity_checks') if isinstance(native.get('identity_checks'), dict) else {}
+    gateway_checks = gateway.get('identity_checks') if isinstance(gateway.get('identity_checks'), dict) else {}
+    native_formats = native.get('identity_formats') if isinstance(native.get('identity_formats'), dict) else {}
+    gateway_formats = gateway.get('identity_formats') if isinstance(gateway.get('identity_formats'), dict) else {}
+
+    identity = [k for k, v in gateway_checks.items() if v is not True]
+    missing_evidence = []
+
+    version_0177_plus = any(
+        (ver := _parse_version_tuple(h.get('version'))) is not None and ver >= (0, 177, 0)
+        for h in (native_headers, gateway_headers)
+    )
+    has_install = any(
+        'x-codex-installation-id' in container
+        for container in (native_headers, gateway_headers, native_meta, gateway_meta)
+    )
+    has_turn_meta = any(
+        'x-codex-turn-metadata' in container
+        for container in (native_headers, gateway_headers, native_meta, gateway_meta)
+    )
+
+    required_gateway_formats = []
+    for key in ('session-id', 'thread-id', 'x-codex-window-id'):
+        if key in native_headers or key in gateway_headers:
+            required_gateway_formats.append(key)
+    if has_install or version_0177_plus:
+        required_gateway_formats.append('x-codex-installation-id')
+
+    required_native_formats = []
+    if 'x-codex-installation-id' in native_headers or version_0177_plus:
+        required_native_formats.append('x-codex-installation-id')
+
+    required_gateway_checks = []
+    if 'session-id' in gateway_headers and 'prompt_cache_key' in gateway_body:
+        required_gateway_checks.append('session_matches_cache')
+    if 'session_id' in gateway_meta and 'prompt_cache_key' in gateway_body:
+        required_gateway_checks.append('metadata_session_matches')
+    if 'thread_id' in gateway_meta and 'thread-id' in gateway_headers:
+        required_gateway_checks.append('metadata_thread_matches')
+    if 'x-codex-window-id' in gateway_meta and 'x-codex-window-id' in gateway_headers:
+        required_gateway_checks.append('window_matches')
+    if has_install or version_0177_plus:
+        required_gateway_checks.append('metadata_installation_matches')
+    if (has_install and has_turn_meta) or version_0177_plus:
+        required_gateway_checks.append('turn_metadata_installation_matches')
+
+    required_native_checks = []
+    if 'x-codex-installation-id' in native_headers or version_0177_plus:
+        required_native_checks.append('metadata_installation_matches')
+    if ('x-codex-installation-id' in native_headers and (
+            'x-codex-turn-metadata' in native_headers or 'x-codex-turn-metadata' in native_meta)) or version_0177_plus:
+        required_native_checks.append('turn_metadata_installation_matches')
+
+    if not gateway_formats:
+        missing_evidence.append('missing_identity_formats')
     else:
-        for key, value in formats.items():
+        for key in required_gateway_formats:
+            value = gateway_formats.get(key)
+            if not isinstance(value, str) or not value:
+                missing_evidence.append('missing_identity_format:' + key)
+        for key, value in gateway_formats.items():
+            if key == 'x-codex-installation-id':
+                if value != 'uuid':
+                    identity.append('unexpected_identity_format:' + key)
+                continue
             # The current observer reports UUID:<window> as other:38. Native
             # evidence must have the same shape; deeper window checks remain
             # explicitly unverified until a richer observer is installed.
             if value not in {'uuid', 'hex32'} and not (key == 'x-codex-window-id' and
-                    value == native.get('identity_formats', {}).get(key) == 'other:38'):
+                    value == native_formats.get(key) == 'other:38'):
                 identity.append('unexpected_identity_format:' + key)
+
+    for key in required_native_formats:
+        value = native_formats.get(key)
+        if not isinstance(value, str) or not value:
+            missing_evidence.append('missing_native_identity_format:' + key)
+    if 'x-codex-installation-id' in native_formats and native_formats['x-codex-installation-id'] != 'uuid':
+        if 'unexpected_identity_format:x-codex-installation-id' not in identity:
+            identity.append('unexpected_identity_format:x-codex-installation-id')
+
+    for key in required_gateway_checks:
+        if not isinstance(gateway_checks.get(key), bool):
+            missing_evidence.append('missing_identity_check:' + key)
+    for key in required_native_checks:
+        if not isinstance(native_checks.get(key), bool):
+            missing_evidence.append('missing_native_identity_check:' + key)
+
     headers = differences(native['headers'], gateway['headers'])
     comparable = []
     native_ua_contract = native.get('user_agent_contract')
@@ -338,15 +450,22 @@ def compare_replay(native, gateway):
     body_records = [record for record in body_records if record['path'] in body]
     body_details = body_difference_details(native, gateway, body_records[:100])
     order_equal = native['header_order'] == gateway['header_order']
+    status = ('drift' if body or identity or header_contract or not order_equal else
+              'unverified' if missing_evidence else 'pass')
     # Differences remain visible even where they are not a body regression.
-    return {'status': 'drift' if body or identity or header_contract or not order_equal else 'pass',
-            'body_diff': body[:100], 'body_diff_details': body_details,
-            'identity_failures': identity, 'header_diff': headers[:100],
-            'scoped_identity_differences': scoped_differences,
-            'identity_boundaries': ['opaque_turn_metadata_contents_unverified', 'window_uuid_suffix_relationship_unverified'],
-            'header_contract_diff': header_contract[:100], 'header_order_equal': order_equal,
-            'compression_equal': native['headers'].get('content-encoding') == gateway['headers'].get('content-encoding'),
-            'wire_size_equal': native['wire_body_bytes'] == gateway['wire_body_bytes']}
+    result = {'status': status,
+              'body_diff': body[:100], 'body_diff_details': body_details,
+              'identity_failures': identity, 'header_diff': headers[:100],
+              'scoped_identity_differences': scoped_differences,
+              'identity_boundaries': ['opaque_turn_metadata_contents_unverified', 'window_uuid_suffix_relationship_unverified'],
+              'header_contract_diff': header_contract[:100], 'header_order_equal': order_equal,
+              'compression_equal': native['headers'].get('content-encoding') == gateway['headers'].get('content-encoding'),
+              'wire_size_equal': native['wire_body_bytes'] == gateway['wire_body_bytes']}
+    if missing_evidence:
+        result['missing_evidence'] = missing_evidence
+        if status == 'unverified':
+            result['reason'] = 'missing_identity_evidence'
+    return result
 
 
 def retain(root, now=None, max_bytes=512 << 20):

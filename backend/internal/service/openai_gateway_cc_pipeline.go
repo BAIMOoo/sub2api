@@ -118,13 +118,21 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	upstreamMsg string,
 	upstreamModel string,
 ) *UpstreamFailoverError {
-	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
-	if !shouldFailover && shouldSkipCodexClientVersion400Protection(ctx, account, resp.StatusCode, respBody, upstreamModel) {
+	egressCtx := withCodexFixedHTTPEgressModel(withCodexFixedHTTPEgressContextForGin(c, account, ctx), upstreamModel)
+	if matchCodexClientVersion400Protection(egressCtx, account, resp.StatusCode, respBody, upstreamModel) {
+		if c != nil && strings.TrimSpace(upstreamModel) != "" {
+			c.Set(codexHTTPVersionGuardModelKey, strings.TrimSpace(upstreamModel))
+		}
 		return nil
 	}
+	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
+	isCodexPlanGated400 := isOpenAIOAuthAccount(account) && isOpenAICodexPlanGatedModelError(resp.StatusCode, respBody)
+	if !shouldFailover && s != nil && s.accountRepo != nil && isCodexPlanGated400 {
+		shouldFailover = true
+	}
 	tempUnscheduled := false
-	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
-		tempUnscheduled = s.rateLimitService.CheckErrorPolicy(ctx, account, resp.StatusCode, respBody, upstreamModel) == ErrorPolicyTempUnscheduled
+	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !isCodexPlanGated400 && !IsResponseCommitted(c) && s.rateLimitService != nil {
+		tempUnscheduled = s.rateLimitService.CheckErrorPolicy(egressCtx, account, resp.StatusCode, respBody, upstreamModel) == ErrorPolicyTempUnscheduled
 		shouldFailover = tempUnscheduled
 	}
 	if account != nil && account.Platform == PlatformGrok {
@@ -158,7 +166,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	})
 	shouldDisable := tempUnscheduled
 	if account.Platform != PlatformGrok && !tempUnscheduled {
-		shouldDisable = s.handleOpenAIAccountUpstreamError(codexHTTPPolicyForRequest(c, account).withEgressErrorContext(ctx), account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+		shouldDisable = s.handleOpenAIAccountUpstreamError(egressCtx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
 	}
 	return s.newOpenAIAccountFailoverError(
 		account,

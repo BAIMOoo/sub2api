@@ -53,6 +53,7 @@ func prepareCodexHTTPIngress(c *gin.Context, account *Account, body []byte) ([]b
 	}
 	if c != nil {
 		c.Set(codexHTTPPreservedStreamOptionsKey, "")
+		c.Set(codexHTTPVersionGuardModelKey, "")
 	}
 	if err := validateCodexHTTPIngressContent(body); err != nil {
 		writeCodexHTTPCompatibilityError(c, err)
@@ -90,7 +91,7 @@ func prepareCodexHTTPIngress(c *gin.Context, account *Account, body []byte) ([]b
 		return nil, err
 	}
 	if streamOptions, hasStreamOptions := request["stream_options"]; hasStreamOptions {
-		if err := validateCodexHTTPStreamOptions(streamOptions); err != nil {
+		if err := validateCodexHTTPStreamOptions(request, streamOptions); err != nil {
 			writeCodexHTTPCompatibilityError(c, err)
 			return nil, err
 		}

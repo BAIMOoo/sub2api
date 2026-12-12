@@ -111,42 +111,105 @@ class EvidenceTests(unittest.TestCase):
         gw_id = '22222222-2222-4222-8222-222222222222'
         install_native = '33333333-3333-4333-8333-333333333333'
         install_gw = '44444444-4444-4444-8444-444444444444'
-        make = lambda sid, iid, summary_delivery, src: http_evidence(
-            SECRET, 'POST', '/backend-api/codex/responses',
-            [
-                ('version', '0.177.3'),
-                ('x-codex-exclude-stream-fields', 'delta.sequence_number,reasoning.added.encrypted_content'),
-                ('x-codex-exclude', 'tools,usage.attribution'),
-                ('x-codex-installation-id', iid),
-                ('session-id', sid),
-                ('host', 'chatgpt.com'),
-            ],
-            {
-                'model': 'gpt-5.5',
-                'prompt_cache_key': sid,
-                'stream_options': {'reasoning_summary_delivery': summary_delivery},
-                'client_metadata': {'session_id': sid, 'x-codex-installation-id': iid},
-                'input': [],
-            },
-            45,
-            src,
-        )
+        install_other = '55555555-5555-4555-8555-555555555555'
+        install_hex32 = '44444444444444448444444444444444'
+
+        def make(sid, iid, summary_delivery, src, *, header_turn_iid=None, body_turn_iid=None):
+            header_turn = json.dumps({'installation_id': header_turn_iid or iid, 'session_id': sid}, separators=(',', ':'))
+            body_turn = json.dumps({'installation_id': body_turn_iid or iid, 'session_id': sid}, separators=(',', ':'))
+            return http_evidence(
+                SECRET, 'POST', '/backend-api/codex/responses',
+                [
+                    ('version', '0.177.3'),
+                    ('x-codex-exclude-stream-fields', 'delta.sequence_number,reasoning.added.encrypted_content'),
+                    ('x-codex-exclude', 'tools,usage.attribution'),
+                    ('x-codex-turn-metadata', header_turn),
+                    ('x-codex-installation-id', iid),
+                    ('session-id', sid),
+                    ('host', 'chatgpt.com'),
+                ],
+                {
+                    'model': 'gpt-5.5',
+                    'prompt_cache_key': sid,
+                    'stream_options': {'reasoning_summary_delivery': summary_delivery},
+                    'client_metadata': {
+                        'session_id': sid,
+                        'x-codex-installation-id': iid,
+                        'x-codex-turn-metadata': body_turn,
+                    },
+                    'input': [],
+                },
+                45,
+                src,
+            )
+
         native_ev = make(native_id, install_native, 'sequential_cutoff', 'native')
         gateway_ev = make(gw_id, install_gw, 'sequential_cutoff', 'gateway')
         self.assertEqual(native_ev['headers']['x-codex-exclude'], 'tools,usage.attribution')
         self.assertNotIn(install_native, json.dumps(native_ev))
+        self.assertNotIn(install_gw, json.dumps(gateway_ev))
+        self.assertNotIn('installation_id', json.dumps(native_ev['headers']['x-codex-turn-metadata']))
         self.assertEqual(native_ev['identity_formats']['x-codex-installation-id'], 'uuid')
         self.assertTrue(gateway_ev['identity_checks']['metadata_installation_matches'])
+        self.assertTrue(gateway_ev['identity_checks']['turn_metadata_installation_matches'])
         passed = compare_replay(native_ev, gateway_ev)
         self.assertEqual(passed['status'], 'pass')
         self.assertEqual(passed['header_contract_diff'], [])
+        self.assertEqual(passed['identity_failures'], [])
 
         drifted_stream = make(gw_id, install_gw, 'immediate', 'gateway')
         self.assertEqual(compare_replay(native_ev, drifted_stream)['status'], 'drift')
 
+        # Third-path installation_id mismatch in embedded JSON and/or wire header must report drift.
+        for label, kwargs in (
+            ('both_turn_metadata', {'header_turn_iid': install_other, 'body_turn_iid': install_other}),
+            ('body_turn_metadata_only', {'header_turn_iid': install_gw, 'body_turn_iid': install_other}),
+            ('header_turn_metadata_only', {'header_turn_iid': install_other, 'body_turn_iid': install_gw}),
+        ):
+            with self.subTest(case=label):
+                drifted_turn = make(gw_id, install_gw, 'sequential_cutoff', 'gateway', **kwargs)
+                self.assertNotIn(install_other, json.dumps(drifted_turn))
+                self.assertFalse(drifted_turn['identity_checks']['turn_metadata_installation_matches'])
+                res = compare_replay(native_ev, drifted_turn)
+                self.assertEqual(res['status'], 'drift')
+                self.assertIn('turn_metadata_installation_matches', res['identity_failures'])
+
+        # 32-char hyphenless hex32 installation IDs must be rejected as drift (strict UUID required).
+        hex32_gateway = make(gw_id, install_hex32, 'sequential_cutoff', 'gateway')
+        hex32_native = make(native_id, install_hex32, 'sequential_cutoff', 'native')
+        self.assertEqual(hex32_gateway['identity_formats']['x-codex-installation-id'], 'hex32')
+        self.assertNotIn(install_hex32, json.dumps(hex32_gateway))
+        for label, pair in (('gateway_hex32', (native_ev, hex32_gateway)), ('both_hex32', (hex32_native, hex32_gateway))):
+            with self.subTest(case=label):
+                res = compare_replay(*pair)
+                self.assertEqual(res['status'], 'drift')
+                self.assertIn('unexpected_identity_format:x-codex-installation-id', res['identity_failures'])
+
         drifted_install_fmt = copy.deepcopy(gateway_ev)
         drifted_install_fmt['identity_formats']['x-codex-installation-id'] = 'other:3'
         self.assertEqual(compare_replay(native_ev, drifted_install_fmt)['status'], 'drift')
+
+        # Missing required 0.177.3 evidence fields must report unverified, never pass.
+        for label, mutate in (
+            ('missing_install_format', lambda e: e['identity_formats'].pop('x-codex-installation-id')),
+            ('missing_metadata_install_check', lambda e: e['identity_checks'].pop('metadata_installation_matches')),
+            ('missing_turn_install_check', lambda e: e['identity_checks'].pop('turn_metadata_installation_matches')),
+            ('empty_identity_formats', lambda e: e['identity_formats'].clear()),
+        ):
+            with self.subTest(case=label):
+                incomplete = copy.deepcopy(gateway_ev)
+                mutate(incomplete)
+                res = compare_replay(native_ev, incomplete)
+                self.assertEqual(res['status'], 'unverified')
+                self.assertEqual(res['reason'], 'missing_identity_evidence')
+                self.assertTrue(res['missing_evidence'])
+
+        # Missing required evidence on native side must also report unverified.
+        incomplete_native = copy.deepcopy(native_ev)
+        incomplete_native['identity_checks'].pop('turn_metadata_installation_matches')
+        res = compare_replay(incomplete_native, gateway_ev)
+        self.assertEqual(res['status'], 'unverified')
+        self.assertIn('missing_native_identity_check:turn_metadata_installation_matches', res['missing_evidence'])
 
     def test_body_diff_identifies_reasoning_item_without_exposing_values(self):
         identity = '12345678-1234-1234-1234-123456789012'
