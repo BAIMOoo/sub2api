@@ -63,7 +63,7 @@ def native_failure_reason(capture, scenario, code, requests):
 
 def native(binary, home, model, capture, timeout, scenario='basic', *,
            reasoning_effort=None, reasoning_summary=None):
-    with tempfile.TemporaryDirectory(prefix='alignment-work-') as work, capture.serve() as proxy:
+    with tempfile.TemporaryDirectory(prefix='alignment-work-') as work:
         expected = 'OK'
         prompt = 'Reply with exactly OK. Do not use tools.'
         if scenario in {'tool', 'compact'}:
@@ -74,12 +74,6 @@ def native(binary, home, model, capture, timeout, scenario='basic', *,
                       'before using a tool. Then use the shell tool to read probe-<n>.txt using '
                       'the number you found. Do not list files or use the network. Reply with exactly '
                       'the contents of the file.')
-        env = {'PATH': str(Path(binary).parent) + ':/usr/local/bin:/usr/bin:/bin', 'HOME': str(home), 'CODEX_HOME': str(home),
-               'LANG': 'C.UTF-8', 'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy, 'ALL_PROXY': proxy,
-               'https_proxy': proxy, 'http_proxy': proxy, 'all_proxy': proxy, 'NO_PROXY': '', 'no_proxy': ''}
-        if not capture.hello_only:
-            env['CODEX_CA_CERTIFICATE'] = str(capture.cert)
-            env['SSL_CERT_FILE'] = str(capture.cert)
         command = [str(binary), 'exec', '--skip-git-repo-check', '--sandbox', 'read-only',
                    '--json', '-m', model, '-c', 'model_provider="openai"',
                    '-c', 'features.apps=false', '-c', 'features.plugins=false',
@@ -91,7 +85,10 @@ def native(binary, home, model, capture, timeout, scenario='basic', *,
         deadline = time.monotonic() + timeout
         if scenario != 'compact':
             _begin_capture_stage(capture, 'single')
-            return _run_native_command([*command, '--ephemeral', prompt], work, env, capture, deadline, expected)
+            with capture.serve() as proxy:
+                env = _native_env(binary, capture, home, proxy)
+                return _run_native_command([*command, '--ephemeral', prompt], work, env,
+                                           capture, deadline, expected)
 
         # The puzzle must arrive after compaction, so it is a new turn in the
         # same session. Only the disposable home stores the synthetic session.
@@ -101,16 +98,34 @@ def native(binary, home, model, capture, timeout, scenario='basic', *,
                          'Do not use the network.')
         with tempfile.TemporaryDirectory(prefix='alignment-codex-home-') as isolated_home:
             Path(isolated_home, 'auth.json').symlink_to(Path(home, 'auth.json').absolute())
-            isolated_env = dict(env, HOME=isolated_home, CODEX_HOME=isolated_home)
             initial = [*command, '-c', 'model_auto_compact_token_limit=1', primer_prompt]
             _begin_capture_stage(capture, 'primer')
-            code = _run_native_command(initial, work, isolated_env, capture, deadline, primer)
+            # Listener lifetime is the phase barrier: serve() stops accepting
+            # and drains every handler before the resume stage can begin.
+            with capture.serve() as proxy:
+                isolated_env = _native_env(binary, capture, isolated_home, proxy)
+                code = _run_native_command(initial, work, isolated_env, capture, deadline, primer)
             posts = [request for request in capture.requests if request['method'] == 'POST']
-            if code or not capture.answer_verified or not compaction_observed(posts) or _stage_budget_exhausted(capture):
+            if (code or not capture.answer_verified or not compaction_observed(posts)
+                    or _stage_budget_exhausted(capture) or getattr(capture, 'errors', [])):
                 return code
             _begin_capture_stage(capture, 'resume', reset=True)
             resumed = [*command, 'resume', '--last', prompt]
-            return _run_native_command(resumed, work, isolated_env, capture, deadline, expected)
+            with capture.serve() as proxy:
+                isolated_env = _native_env(binary, capture, isolated_home, proxy)
+                return _run_native_command(resumed, work, isolated_env, capture, deadline, expected)
+
+
+def _native_env(binary, capture, home, proxy):
+    env = {'PATH': str(Path(binary).parent) + ':/usr/local/bin:/usr/bin:/bin',
+           'HOME': str(home), 'CODEX_HOME': str(home), 'LANG': 'C.UTF-8',
+           'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy, 'ALL_PROXY': proxy,
+           'https_proxy': proxy, 'http_proxy': proxy, 'all_proxy': proxy,
+           'NO_PROXY': '', 'no_proxy': ''}
+    if not capture.hello_only:
+        env['CODEX_CA_CERTIFICATE'] = str(capture.cert)
+        env['SSL_CERT_FILE'] = str(capture.cert)
+    return env
 
 
 def _run_native_command(command, work, env, capture, deadline, expected):
@@ -462,6 +477,10 @@ class Runner:
                         reason = native_failure_reason(cap, scenario, code, requests)
                         if reason:
                             row['reason'] = reason
+                        elif scenario in {'tool', 'compact'} and not reasoning_replay:
+                            # Missing replay is a pre-gate: never contact the
+                            # production gateway just to downgrade afterwards.
+                            row['reason'] = 'native_reasoning_id_replay_not_observed'
                         else:
                             row['replays'], row['status'] = replay_native(
                                 self.cfg, run, expires, directory, name, requests, tls, expected_mode)
