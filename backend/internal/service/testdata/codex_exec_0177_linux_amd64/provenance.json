@@ -1,0 +1,105 @@
+{
+  "schema": 1,
+  "captured_date": "2026-12-12",
+  "purpose": "fixed official codex exec 0.177.3 Linux x86_64 layered local reference",
+  "release_tag": "rust-v0.177.3",
+  "release_id": 478976751,
+  "release_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.3",
+  "binary_version": "codex-cli 0.177.3",
+  "binary_target": "x86_64-unknown-linux-musl",
+  "binaries": {
+    "codex": {
+      "asset": "codex-x86_64-unknown-linux-musl.tar.gz",
+      "archive_sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a",
+      "extracted_binary_sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e"
+    },
+    "codex_code_mode_host": {
+      "asset": "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
+      "archive_sha256": "f3a06d6cbb093796a7bb05e4fd5bf49830f4f4f7c1ad1370bf3d6a19132512ce",
+      "extracted_binary_sha256": "3ce2ec422fe8b673d2ca02e5248c317429c8366bd85fa7f279c89a6d4612412a"
+    }
+  },
+  "host_platform": "Darwin arm64 (Apple Silicon / Rosetta Linux x86_64 emulation)",
+  "distribution": "Alpine Linux 3.24.4",
+  "container_image": "python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e",
+  "docker_platform": "linux/amd64",
+  "kernel": "6.12.76-linuxkit",
+  "isolation": {
+    "network_mode": "none",
+    "read_only_rootfs": true,
+    "hosts_override": {
+      "chatgpt.com": "127.0.0.1"
+    },
+    "repo_mounted_into_container": false,
+    "real_auth_accessed": false,
+    "real_model_provider_contacted": false
+  },
+  "observed_identity": {
+    "version": "0.177.3",
+    "originator": "codex_exec",
+    "user_agent": "codex_exec/0.177.3 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.177.3)",
+    "accept_encoding": "zstd,gzip"
+  },
+  "layers": {
+    "http_synthetic_oauth_custom_ca": {
+      "evidence_scope": "HTTP/1.1 request line, lowercase ordered headers, zstd frame header, and decoded Standard/Lite/Compact V2/Astra Persistent request bodies",
+      "models": {
+        "standard": "gpt-5.5",
+        "lite": "gpt-6.2-sol",
+        "astra": "gpt-6.3-astra",
+        "astra_persistent_fixture": "astra.json",
+        "compact_v2": "gpt-5.5"
+      },
+      "scenarios_captured": [
+        "standard_basic",
+        "standard_summary",
+        "standard_tool",
+        "lite_basic",
+        "astra_basic",
+        "astra_persistent",
+        "astra_summary",
+        "astra_tool",
+        "cookie_probe",
+        "turn_state_probe",
+        "compact_v2",
+        "astra_effort_update"
+      ],
+      "repeatability_verified": true,
+      "cookie_order_verified_separately": true,
+      "turn_state_order_verified_separately": true,
+      "stream_options_observed_with_reasoning_summary": {
+        "reasoning_summary_delivery": "sequential_cutoff"
+      },
+      "not_native_tls_evidence": true
+    },
+    "native_tls_clienthello_no_ca_no_proxy": {
+      "evidence_scope": "Default Linux x86_64 native-tls/OpenSSL ClientHello structural offer across bootstrap/models/accounts_check, responses_websocket leg, and responses_http fallback leg",
+      "standard_total_hellos": 46,
+      "lite_total_hellos": 46,
+      "astra_total_hellos": 46,
+      "total_hellos_clean_run": 138,
+      "traced_leg_breakdown_per_model": {
+        "bootstrap_models_and_accounts_check": 22,
+        "responses_websocket_leg": 12,
+        "responses_http_fallback_leg": 12
+      },
+      "all_captured_hellos_identical": true,
+      "alpn_protocols": [],
+      "has_grease": false,
+      "ja3_md5": "0b85eb0d4981e69064e40753e4f0ac5f",
+      "fixture_path": "backend/internal/pkg/tlsfingerprint/testdata/codex_exec_0177_linux_amd64_clienthello.json",
+      "not_negotiated_or_same_transaction_http": true
+    }
+  },
+  "layered_evidence": true,
+  "single_native_end_to_end_capture": false,
+  "limits": [
+    "No authenticated real OAuth, PAT, or SetupToken provider acceptance is proved by these local fixtures.",
+    "Synthetic OAuth HTTPS capture uses a local inspection CA and is strictly HTTP/body/compression evidence, never native TLS evidence.",
+    "Native ClientHello capture terminates before ServerHello and is independent of the HTTP capture.",
+    "In 0.177.3, ChatGPT workspace routing discovery (GET /backend-api/wham/accounts/check) runs inside both responses_websocket and responses_http spans before POST /backend-api/codex/responses; without a trusted CA, TLS closes at discovery/handshake, and source inspection of codex-rs/http-client/src/outbound_proxy.rs confirms BackendClient and ModelClient share the same default native-tls reqwest connector.",
+    "Lite without additional_tools was tested by disabling shell_tool/unified_exec/view_image/collab, but codex exec CLI still emits built-in functions/clock/collaboration tools in additional_tools; zero-tool Lite omission remains unexercised by the CLI binary.",
+    "Cross-turn configuration_update emission on exec resume --last was not triggered when starting a fresh resume process whose startup baseline already matched the target effort.",
+    "Compaction uses streaming Responses V2 (compaction_trigger on /backend-api/codex/responses); legacy /responses/compact is not exercised."
+  ]
+}
