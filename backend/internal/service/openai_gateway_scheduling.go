@@ -842,7 +842,10 @@ func resolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedMode
 			return ""
 		}
 		if requireCompact {
-			return resolveOpenAICompactForwardModel(account, upstreamModel)
+			upstreamModel = resolveOpenAICompactForwardModel(account, upstreamModel)
+		}
+		if isOfficialOpenAIUpstreamAccount(account) && openai.GPT63ModelID(upstreamModel) != "" {
+			return normalizeOpenAIModelForUpstream(account, upstreamModel)
 		}
 		return upstreamModel
 	}

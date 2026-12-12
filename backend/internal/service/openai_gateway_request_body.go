@@ -1545,12 +1545,32 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte, httpPolicy code
 	return replaceOpenAIRawInput(normalized, input, items), true, nil
 }
 
+func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
+	normalized, _, err := normalizeGPT63ResponsesRequestWithRemoved(body, model)
+	return normalized, err
+}
+
+func normalizeGPT63ResponsesRequestWithRemoved(body []byte, model string) ([]byte, []string, error) {
+	if openai.GPT63ModelID(model) == "" {
+		return body, nil, nil
+	}
+	if err := validateGPT61RawEffort(body, model); err != nil {
+		return body, nil, err
+	}
+	return normalizeGPT6ResponsesSamplingWithRemoved(body, model)
+}
+
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
-	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
-		return body, false, nil
+	out, removed, err := normalizeGPT6ResponsesSamplingWithRemoved(body, model)
+	return out, len(removed) > 0, err
+}
+
+func normalizeGPT6ResponsesSamplingWithRemoved(body []byte, model string) ([]byte, []string, error) {
+	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+		return body, nil, nil
 	}
 	out := body
-	changed := false
+	var removed []string
 	for _, key := range []string{"temperature", "top_p", "top_logprobs", "logprobs"} {
 		if !gjson.GetBytes(out, key).Exists() {
 			continue
@@ -1558,12 +1578,13 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
 		var err error
 		out, err = sjson.DeleteBytes(out, key)
 		if err != nil {
-			return body, false, fmt.Errorf("remove GPT-6 sampling parameter %s: %w", key, err)
+			return body, nil, fmt.Errorf("remove GPT-6 sampling parameter %s: %w", key, err)
 		}
-		changed = true
+		removed = append(removed, key)
 	}
 	if include := gjson.GetBytes(out, "include"); include.IsArray() {
 		items := include.Array()
+		removedLogprobsInclude := false
 		for i := len(items) - 1; i >= 0; i-- {
 			if items[i].String() != "message.output_text.logprobs" {
 				continue
@@ -1571,12 +1592,15 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
 			var err error
 			out, err = sjson.DeleteBytes(out, fmt.Sprintf("include.%d", i))
 			if err != nil {
-				return body, false, fmt.Errorf("remove GPT-6 logprobs include: %w", err)
+				return body, nil, fmt.Errorf("remove GPT-6 logprobs include: %w", err)
 			}
-			changed = true
+			removedLogprobsInclude = true
+		}
+		if removedLogprobsInclude {
+			removed = append(removed, "include.message.output_text.logprobs")
 		}
 	}
-	return out, changed, nil
+	return out, removed, nil
 }
 
 func normalizeOpenAIResponsesReasoningMode(body []byte, model string) ([]byte, bool, error) {
@@ -2426,6 +2450,32 @@ func writeOpenAIFastPolicyBlockedResponse(c *gin.Context, err *OpenAIFastBlocked
 	})
 }
 
+// writeOpenAIReasoningEffortPolicyDeniedResponse writes a 403 JSON response
+// (or a Responses SSE failure event when compact/slot-wait keepalive already
+// committed HTTP 200 text/event-stream headers) for a request denied by the
+// group reasoning effort policy.
+func writeOpenAIReasoningEffortPolicyDeniedResponse(c *gin.Context, err error) {
+	if c == nil || err == nil {
+		return
+	}
+	MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+	MarkResponseCommitted(c)
+	if StopOpenAICompactSSEKeepaliveCommitted(c) ||
+		(c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+		writeOpenAICompactSSEFailureMessage(c, http.StatusForbidden, "permission_error", err.Error())
+		return
+	}
+	if c.Writer == nil {
+		return
+	}
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": gin.H{
+			"type":    "permission_error",
+			"message": err.Error(),
+		},
+	})
+}
+
 // applyOpenAIFastPolicyToWSResponseCreate evaluates the OpenAI fast policy
 // against a single client→upstream WebSocket frame whose top-level
 // "type"=="response.create". It mirrors the HTTP-side
@@ -2898,16 +2948,25 @@ func validateGPT61CompatRequest(body []byte, model string) error {
 }
 
 func validateGPT61RawEffort(body []byte, model string) error {
-	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" {
+	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
 		return nil
 	}
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
-		if err := openai.ValidateGPT61ReasoningEffort(model, gjson.GetBytes(body, path).String()); err != nil {
+		effort := gjson.GetBytes(body, path).String()
+		if path == "reasoning.effort" && isGPT63PersistentEffort(model, effort) {
+			continue
+		}
+		if err := openai.ValidateGPT61ReasoningEffort(model, effort); err != nil {
+			return err
+		}
+	}
+	if cfgEffort := latestTrackedOpenAIConfigurationUpdateEffort(body, model); cfgEffort != "" && !isGPT63PersistentEffort(model, cfgEffort) {
+		if err := openai.ValidateGPT61ReasoningEffort(model, cfgEffort); err != nil {
 			return err
 		}
 	}
 	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(gjson.GetBytes(body, "model").String())
-	for _, effort := range []string{"none", "minimal"} {
+	for _, effort := range []string{"none", "minimal", "ultra", "persistent"} {
 		if strings.HasSuffix(strings.ToLower(requestedModel), "-"+effort) {
 			return openai.ValidateGPT61ReasoningEffort(model, effort)
 		}

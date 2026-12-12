@@ -18,6 +18,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -137,9 +138,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 ) (*OpenAIForwardResult, error) {
 	requestedModel := reqModel
 	upstreamPassthroughModel := ""
+	compactFallbackAlias := ""
+	compactMappedModel := ""
 	httpPolicy := codexHTTPPolicyForRequest(c, account)
 	if isOpenAIResponsesCompactPath(c) {
-		compactMappedModel := s.resolveOpenAICompactFallbackModel(account, reqModel)
+		compactFallbackAlias, compactMappedModel = s.resolveOpenAICompactFallbackModels(account, reqModel)
 		if compactMappedModel != "" && compactMappedModel != reqModel {
 			nextBody, setErr := sjson.SetBytes(body, "model", compactMappedModel)
 			if setErr != nil {
@@ -148,6 +151,29 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			body = nextBody
 			upstreamPassthroughModel = compactMappedModel
 			attemptImageIntentInvalidated = true
+		}
+	}
+	if account != nil && account.IsOpenAI() && isOfficialOpenAIUpstreamAccount(account) {
+		if currentModel := firstNonEmpty(strings.TrimSpace(gjson.GetBytes(body, "model").String()), reqModel); openai.GPT63ModelID(currentModel) != "" {
+			resolvedModel := normalizeOpenAIModelForUpstream(account, currentModel)
+			if resolvedModel != "" && resolvedModel != currentModel {
+				nextBody, setErr := sjson.SetBytes(body, "model", resolvedModel)
+				if setErr != nil {
+					return nil, fmt.Errorf("set gpt-6.3 passthrough model: %w", setErr)
+				}
+				body, upstreamPassthroughModel, attemptImageIntentInvalidated = nextBody, resolvedModel, true
+			}
+			derivedEffort, suffixErr := resolveOpenAIHTTPGPT63LocalEffortSuffix(ctx, c, account, body, resolvedModel, currentModel, requestedModel, compactFallbackAlias)
+			if suffixErr != nil {
+				return nil, suffixErr
+			}
+			if derivedEffort != "" {
+				nextBody, setErr := sjson.SetBytes(body, "reasoning.effort", derivedEffort)
+				if setErr != nil {
+					return nil, fmt.Errorf("set gpt-6.3 passthrough reasoning effort: %w", setErr)
+				}
+				body, reasoningEffort = nextBody, extractOpenAIReasoningEffortFromBody(nextBody, resolvedModel, requestedModel)
+			}
 		}
 	}
 
@@ -274,6 +300,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	policyModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	if policyModel == "" {
 		policyModel = reqModel
+	}
+	if cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, body); ceilingErr != nil {
+		if IsReasoningEffortPolicyDenied(ceilingErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, ceilingErr)
+		}
+		return nil, ceilingErr
+	} else if changed {
+		body = cappedBody
+		reasoningEffort = extractOpenAIReasoningEffortFromBody(body, policyModel, reqModel)
 	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, policyModel, body)
 	if policyErr != nil {
@@ -429,13 +464,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				continue
 			}
 			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(probeBody)))
-			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
-			); retry {
+			if retryBody, fallbackModel, retry, policyErr := s.prepareOpenAICompactFallbackRetryWithContext(
+				ctx, c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
+			); policyErr != nil {
+				if IsReasoningEffortPolicyDenied(policyErr) {
+					writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+				}
+				return nil, policyErr
+			} else if retry {
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
 				upstreamPassthroughModel = fallbackModel
+				reasoningEffort = extractOpenAIReasoningEffortFromBody(body, fallbackModel, reqModel)
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -473,11 +514,18 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if reqStream {
 			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
-					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
-				); retry {
+				if retryBody, fallbackModel, retry, policyErr := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+					ctx, c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
+				); policyErr != nil {
+					_ = resp.Body.Close()
+					if IsReasoningEffortPolicyDenied(policyErr) {
+						writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+					}
+					return nil, policyErr
+				} else if retry {
 					body = retryBody
 					upstreamPassthroughModel = fallbackModel
+					reasoningEffort = extractOpenAIReasoningEffortFromBody(body, fallbackModel, reqModel)
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -506,11 +554,18 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				result, handleErr = s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
 			}
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
-					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
-				); retry {
+				if retryBody, fallbackModel, retry, policyErr := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+					ctx, c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
+				); policyErr != nil {
+					_ = resp.Body.Close()
+					if IsReasoningEffortPolicyDenied(policyErr) {
+						writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+					}
+					return nil, policyErr
+				} else if retry {
 					body = retryBody
 					upstreamPassthroughModel = fallbackModel
+					reasoningEffort = extractOpenAIReasoningEffortFromBody(body, fallbackModel, reqModel)
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -549,12 +604,17 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		usage = &OpenAIUsage{}
 	}
 
+	passthroughBillingModel := ""
+	if openai.GPT63ModelID(upstreamPassthroughModel) != "" {
+		passthroughBillingModel = upstreamPassthroughModel
+	}
 	forwardResult := &OpenAIForwardResult{
 		RequestID:                     resp.Header.Get("x-request-id"),
 		UpstreamHeaders:               resp.Header,
 		ResponseID:                    responseID,
 		Usage:                         *usage,
 		Model:                         reqModel,
+		BillingModel:                  passthroughBillingModel,
 		UpstreamModel:                 upstreamPassthroughModel,
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),

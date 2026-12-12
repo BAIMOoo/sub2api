@@ -13,6 +13,7 @@ import (
 )
 
 var codexModelMap = map[string]string{
+	"gpt-6.3-astra":        "gpt-6.3-astra",
 	"gpt-6.2-sol":          "gpt-6.2-sol",
 	"gpt-6.2-astra":        "gpt-6.2-astra",
 	"gpt-6.1-terra":        "gpt-6.1-terra",
@@ -69,6 +70,7 @@ var codexVersionModelPrefixes = []struct {
 	target string
 }{
 	{prefix: "gpt-6.1-terra", target: "gpt-6.1-terra"},
+	{prefix: "gpt-6.3-astra", target: "gpt-6.3-astra"},
 	{prefix: "gpt-6.2-sol", target: "gpt-6.2-sol"},
 	{prefix: "gpt-6.2-astra", target: "gpt-6.2-astra"},
 	{prefix: "gpt-6.1-sol", target: "gpt-6.1-sol"},
@@ -1423,7 +1425,32 @@ func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any) bool {
 	return modified
 }
 
+func isOfficialOpenAIUpstreamAccount(account *Account) bool {
+	return account == nil || account.UsesOpenAICodexProtocol() ||
+		(account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(account.GetOpenAIBaseURL()))
+}
+
+func normalizeGPT63ModelForUpstream(account *Account, model string) string {
+	trimmed := strings.TrimSpace(model)
+	base := openai.GPT63ModelID(trimmed)
+	if base == "" {
+		return trimmed
+	}
+	if isOfficialOpenAIUpstreamAccount(account) {
+		return NormalizeOpenAICompatRequestedModel(trimmed)
+	}
+	if !strings.Contains(trimmed, "/") {
+		if suffix, ok := strings.CutPrefix(openai.CanonicalizeOpenAIModelAliasSpelling(trimmed), base+"-"); ok && (isOpenAIGPT6EffortSuffix(suffix) || suffix == "openai-compact") {
+			return base
+		}
+	}
+	return trimmed
+}
+
 func normalizeOpenAIModelForUpstream(account *Account, model string) string {
+	if (account == nil || account.UsesOpenAICodexProtocol() || account.IsOpenAI() || account.Platform == "") && openai.GPT63ModelID(model) != "" {
+		return normalizeGPT63ModelForUpstream(account, model)
+	}
 	if account == nil || account.UsesOpenAICodexProtocol() {
 		return normalizeCodexModel(model)
 	}
