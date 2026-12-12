@@ -291,8 +291,12 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetryWithContext(
 		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
 		return currentBody, "", false, nil
 	}
+	currentModel := firstNonEmpty(strings.TrimSpace(gjson.GetBytes(currentBody, "model").String()), requestedModel)
+	egressCtx := withCodexFixedHTTPEgressModel(withCodexFixedHTTPEgressContextForGin(c, account, ctx), currentModel)
+	if matchCodexClientVersion400Protection(egressCtx, account, statusCode, upstreamBody, currentModel) {
+		return currentBody, "", false, nil
+	}
 	rawFallbackModel, fallbackModel := s.resolveOpenAICompactFallbackModels(account, requestedModel)
-	currentModel := strings.TrimSpace(gjson.GetBytes(currentBody, "model").String())
 	if openai.GPT63ModelID(fallbackModel) != "" {
 		fallbackModel = normalizeOpenAIModelForUpstream(account, fallbackModel)
 		currentModel = normalizeOpenAIModelForUpstream(account, currentModel)

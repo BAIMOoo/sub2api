@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestRateLimitService_HandleUpstreamError_CodexClientVersionMismatchSkipsCooldownAndFailover(t *testing.T) {
@@ -454,6 +455,142 @@ func TestOpenAIGateway_FixedHTTP400VersionLagSurfaces400WithoutCooldownOrFailove
 		require.Empty(t, repo.modelRateLimitCalls)
 		require.Zero(t, repo.tempCalls)
 	})
+}
+
+func TestOpenAIGateway_FixedHTTP400ExplicitCompactVersionLagSkipsFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		initialModel  = "gpt-6.3-astra"
+		fallbackModel = "gpt-6.1-sol"
+		planGated400  = `{"detail":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}`
+		context400    = `{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`
+		completedSSE  = "event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_compact","status":"completed","model":"gpt-6.1-sol","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"
+		versionLagSSE = "event: response.failed\n" +
+			`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_request_error","message":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}}}` + "\n\n"
+	)
+
+	cases := []struct {
+		name           string
+		passthrough    bool
+		streamSignal   bool
+		minimalVersion string
+		upstreamError  string
+		wantFallback   bool
+	}{
+		{
+			name:           "forward_http_version_lag",
+			minimalVersion: "0.178.0",
+			upstreamError:  planGated400,
+		},
+		{
+			name:           "passthrough_http_version_lag",
+			passthrough:    true,
+			minimalVersion: "0.178.0",
+			upstreamError:  planGated400,
+		},
+		{
+			name:           "stream_signal_version_lag",
+			streamSignal:   true,
+			minimalVersion: "0.178.0",
+		},
+		{
+			name:           "genuine_plan_gated_still_uses_compact_fallback",
+			minimalVersion: "0.177.3",
+			upstreamError:  planGated400,
+			wantFallback:   true,
+		},
+		{
+			name:           "context_length_still_uses_compact_fallback",
+			minimalVersion: "0.178.0",
+			upstreamError:  context400,
+			wantFallback:   true,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &modelNotFoundAccountRepoStub{}
+			rateLimit := &RateLimitService{accountRepo: repo}
+			success := func() *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(completedSSE)),
+				}
+			}
+			responses := make([]*http.Response, 0, 2)
+			if tc.streamSignal {
+				responses = append(responses, &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(versionLagSSE)),
+				})
+			} else {
+				responses = append(responses, &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tc.upstreamError)),
+				})
+			}
+			responses = append(responses, success())
+			upstream := &httpUpstreamRecorder{responses: responses}
+			svc := &OpenAIGatewayService{
+				cfg: &config.Config{Gateway: config.GatewayConfig{
+					OpenAICompactModel: fallbackModel,
+				}},
+				accountRepo:      repo,
+				httpUpstream:     upstream,
+				rateLimitService: rateLimit,
+			}
+			account := codexBodyEncodingTestAccount(int64(170 + i))
+			account.Extra = map[string]any{"openai_oauth_passthrough": tc.passthrough}
+			account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{
+				Source:   "upstream",
+				SyncedAt: time.Now().UTC().Format(time.RFC3339),
+				Models: map[string]UpstreamModelMetadata{
+					initialModel: {
+						ID:                   initialModel,
+						MinimalClientVersion: tc.minimalVersion,
+					},
+				},
+			})
+			body := []byte(`{"model":"gpt-6.3-astra","stream":true,"input":[{"type":"message","role":"user","content":"compact this"},{"type":"compaction_trigger"}]}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request.Header.Set("User-Agent", "noncodex-harness/1")
+			MarkOpenAINativeCompactionV2(c)
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+
+			result, err := svc.Forward(c.Request.Context(), c, account, body)
+
+			wantRequests := 1
+			if tc.wantFallback {
+				wantRequests = 2
+			}
+			require.Len(t, upstream.bodies, wantRequests)
+			require.Equal(t, initialModel, gjson.GetBytes(upstream.bodies[0], "model").String())
+			if tc.wantFallback {
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, fallbackModel, gjson.GetBytes(upstream.bodies[1], "model").String())
+				require.True(t, HasCompactionTriggerInInput(upstream.bodies[1]))
+				require.Empty(t, repo.modelRateLimitCalls)
+				require.Zero(t, repo.tempCalls)
+				return
+			}
+
+			require.Error(t, err)
+			require.Nil(t, result)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			var failoverErr *UpstreamFailoverError
+			require.NotErrorAs(t, err, &failoverErr)
+			require.Empty(t, repo.modelRateLimitCalls, "version-lag 400 must not cool down the compact fallback")
+			require.Zero(t, repo.tempCalls, "version-lag 400 must not temporarily unschedule the account")
+		})
+	}
 }
 
 func TestOpenAIGateway_FixedHTTP400GenuinePlanGatedKeepsCooldownAndFailover(t *testing.T) {
