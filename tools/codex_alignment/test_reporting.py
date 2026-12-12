@@ -153,6 +153,36 @@ class ReportingTests(unittest.TestCase):
         changed['scenarios'][0]['replays'][0]['provider_verified'] = False
         self.assertNotEqual(notification_signature(report), notification_signature(changed))
 
+    def test_native_budget_exhaustion_reports_stage_and_safe_counts(self):
+        report = sample()
+        report['status'] = 'unverified'
+        report['findings'] = ['v0_177_3-lite-compact:native_request_budget_exhausted:resume']
+        row = report['scenarios'][0]
+        row.update({
+            'name': 'v0_177_3-lite-compact', 'status': 'unverified', 'answer_verified': False,
+            'reason': 'native_request_budget_exhausted:resume',
+            'capture_errors': ['native_request_budget_exhausted', 'PRIVATE_PROVIDER_ERROR'],
+            'cli_output': 'PRIVATE_CLI_OUTPUT', 'token': 'PRIVATE_TOKEN',
+            'budget_exhausted_stage': 'resume',
+            'budget': {
+                'scope': 'per_stage', 'limit_per_stage': 16, 'total_limit': 32,
+                'used': 29, 'rejected': 1, 'first_exhausted_stage': 'resume',
+                'stages': [
+                    {'stage': 'primer', 'started': True, 'limit': 16, 'used': 13, 'rejected': 0,
+                     'methods': {'GET': 4, 'POST': 9}},
+                    {'stage': 'resume', 'started': True, 'limit': 16, 'used': 16, 'rejected': 1,
+                     'methods': {'GET': 3, 'POST': 13}},
+                ],
+            },
+        })
+        text = document(report)
+        for expected in ('本地采集请求预算耗尽（resume 阶段）', '每阶段上限 16 次，硬上限 32 次',
+                         'primer 阶段 已用 13/16 次（GET 4、POST 9），拒绝 0 次',
+                         'resume 阶段 已用 16/16 次（GET 3、POST 13），拒绝 1 次',
+                         '首个预算耗尽阶段：resume 阶段', '证据不足，尚未验证'):
+            self.assertIn(expected, text)
+        self.assertNotIn('PRIVATE_', text)
+
 
 class DeliveryTests(unittest.TestCase):
     def test_wechat_sends_one_encrypted_markdown_file_with_full_unicode_content(self):

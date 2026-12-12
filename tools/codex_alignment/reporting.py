@@ -11,11 +11,12 @@ from zoneinfo import ZoneInfo
 
 STATUS = {'pass': '检查通过', 'drift': '发现请求差异', 'unverified': '证据不足，尚未验证'}
 CASES = {'basic': '普通问答', 'tool': '调用工具后继续回答', 'compact': '压缩上下文后继续回答'}
-BRIDGES = {'compat-responses': 'Responses 接口', 'compat-chat': 'Chat Completions 接口',
-           'compat-messages': 'Messages 接口'}
+BRIDGES = {'compat-responses': 'Responses 接口', 'compat-chat': 'Chat Completions 接口', 'compat-messages': 'Messages 接口'}
+BUDGET_STAGES = {'single': '单阶段', 'primer': 'primer 阶段', 'resume': 'resume 阶段'}
 REASONS = {
     'native_tool_continuation_not_observed': '没有采集到工具调用后的继续请求',
     'native_compact_not_observed': '没有采集到上下文压缩流程',
+    'native_request_budget_exhausted': '本地采集请求预算耗尽，检测已硬中断；被拒绝的请求没有发往上游，不能作为通过',
     'native_expected_answer_not_observed': '没有得到预期回答，不能确认工具或问答成功',
     'native_capture_or_provider_incomplete': '官方请求的采集或响应不完整',
     'native_reasoning_id_replay_not_observed': '本轮没有采集到带 id 和 encrypted_content 的 reasoning 续轮，或两字段无法与上游响应匹配',
@@ -51,6 +52,10 @@ BOUNDARIES = {
 
 
 def reason(code):
+    base, _, stage = str(code).partition(':')
+    if base == 'native_request_budget_exhausted':
+        detail = '（' + BUDGET_STAGES[stage] + '）' if stage in BUDGET_STAGES else ''
+        return '本地采集请求预算耗尽' + detail + '，检测已硬中断；被拒绝的请求没有发往上游，不能作为通过'
     return REASONS.get(code, '需要进一步查看原始记录（原因代码：' + str(code) + '）')
 
 
@@ -63,6 +68,35 @@ def label(row):
         version, mode, case = match.groups()
         return 'Codex exec ' + version.replace('_', '.') + ' / ' + mode.capitalize() + ' / ' + CASES[case]
     return name
+
+
+def budget_summary(row):
+    budget = row.get('budget')
+    if not isinstance(budget, dict):
+        return ''
+    entries = []
+    limit, total_limit = budget.get('limit_per_stage'), budget.get('total_limit')
+    if isinstance(limit, int) and isinstance(total_limit, int):
+        entries.append('每阶段上限 ' + str(limit) + ' 次，硬上限 ' + str(total_limit) + ' 次')
+    for item in budget.get('stages', []):
+        if not isinstance(item, dict) or item.get('stage') not in BUDGET_STAGES:
+            continue
+        stage = BUDGET_STAGES[item['stage']]
+        if not item.get('started'):
+            entries.append(stage + '未启动')
+            continue
+        used, stage_limit = item.get('used'), item.get('limit')
+        if not isinstance(used, int) or not isinstance(stage_limit, int):
+            continue
+        methods = item.get('methods') if isinstance(item.get('methods'), dict) else {}
+        detail = '、'.join(name + ' ' + str(methods[name]) for name in ('GET', 'POST', 'OTHER')
+                           if isinstance(methods.get(name), int))
+        rejected = item.get('rejected') if isinstance(item.get('rejected'), int) else 0
+        entries.append(stage + ' 已用 ' + str(used) + '/' + str(stage_limit) + ' 次' +
+                       ('（' + detail + '）' if detail else '') + '，拒绝 ' + str(rejected) + ' 次')
+    if first := BUDGET_STAGES.get(budget.get('first_exhausted_stage')):
+        entries.append('首个预算耗尽阶段：' + first)
+    return '；'.join(entries) + '。' if entries else ''
 
 
 def completed(replay):
@@ -190,6 +224,8 @@ def document(report):
             detail = ('预期回答已核对' if row.get('answer_verified') else '预期回答未确认') + '；生产重放 ' + str(
                 sum(completed(p) for p in row.get('replays', []))) + '/' + str(len(row.get('replays', []))) + ' 完成；' + detail
         checks.append(label(row) + '：' + detail + '。')
+        if budget := budget_summary(row):
+            checks.append(label(row) + '请求预算：' + budget)
     for key, description in [('header_order_equal', '可比请求头顺序'), ('compression_equal', '请求压缩方式')]:
         checked = [p[key] for p in replays if key in p]
         checks.append(description + '：' + ('已比较 ' + str(len(checked)) + ' 次，' +

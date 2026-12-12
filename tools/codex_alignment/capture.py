@@ -231,7 +231,10 @@ class Capture:
         self.tls.set_alpn_protocols(['http/1.1'])
         self.max_requests, self.hello_only = max_requests, hello_only
         self.lock, self.requests, self.hellos, self.errors = threading.Lock(), [], [], []
-        self.count = 0
+        self.stage, self.started_stages = 'single', set()
+        self.stage_counts, self.stage_methods, self.stage_refusals = {}, {}, {}
+        self.first_budget_exhausted_stage, self.stage_resets = None, 0
+        self.count = self.total_count = 0
         self.budget = budget
         self.websocket_refusals = 0
         self.auth_tunnels = 0
@@ -240,14 +243,51 @@ class Capture:
         self.decode_failures = []
         self.sockets = set()
 
-    def reserve(self):
+    def begin_stage(self, stage, reset=False):
+        if stage not in {'single', 'primer', 'resume'}:
+            raise ValueError('invalid_capture_stage')
+        with self.lock:
+            if reset:
+                if self.stage != 'primer' or stage != 'resume' or self.stage_resets:
+                    raise ValueError('invalid_stage_budget_reset')
+                self.count = 0
+                self.stage_resets += 1
+            self.stage = stage
+            self.started_stages.add(stage)
+
+    def reserve(self, method=None):
+        method = method if method in {'GET', 'POST'} else 'OTHER'
         with self.lock:
             if self.count >= self.max_requests:
+                self.stage_refusals[self.stage] = self.stage_refusals.get(self.stage, 0) + 1
+                if self.first_budget_exhausted_stage is None:
+                    self.first_budget_exhausted_stage = self.stage
                 raise ValueError('native_request_budget_exhausted')
             if self.budget is not None:
                 self.budget.reserve()
             self.count += 1
-            return self.count
+            self.total_count += 1
+            self.started_stages.add(self.stage)
+            self.stage_counts[self.stage] = self.stage_counts.get(self.stage, 0) + 1
+            methods = self.stage_methods.setdefault(self.stage, {})
+            methods[method] = methods.get(method, 0) + 1
+            return self.total_count
+
+    def budget_exhausted(self):
+        with self.lock:
+            return self.first_budget_exhausted_stage is not None
+
+    def budget_diagnostics(self, stages):
+        with self.lock:
+            entries = [{'stage': stage, 'started': stage in self.started_stages,
+                        'limit': self.max_requests, 'used': self.stage_counts.get(stage, 0),
+                        'rejected': self.stage_refusals.get(stage, 0),
+                        'methods': dict(self.stage_methods.get(stage, {}))} for stage in stages]
+            return {'scope': 'per_stage' if len(stages) > 1 else 'single_stage',
+                    'limit_per_stage': self.max_requests, 'total_limit': self.max_requests * len(stages),
+                    'used': sum(entry['used'] for entry in entries),
+                    'rejected': sum(entry['rejected'] for entry in entries),
+                    'first_exhausted_stage': self.first_budget_exhausted_stage, 'stages': entries}
 
     def handle(self, conn):
         conn.settimeout(120)
@@ -351,7 +391,7 @@ class Capture:
                     except zstandard.ZstdError:
                         self.decode_failures.append({'valid_zstd_frame': False})
                     raise
-                number = self.reserve()
+                number = self.reserve(method)
                 record = http_evidence(self.secret, method, clean_path, pairs, decoded, len(raw),
                                        'native_http_custom_ca_inspection')
                 atomic_json(self.output / ('native-%03d-http.json' % number), record)
