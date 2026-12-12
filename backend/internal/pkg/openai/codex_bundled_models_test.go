@@ -13,6 +13,7 @@ func TestBundledCodexModelMinimalClientVersions(t *testing.T) {
 		"gpt-6.1-terra": "0.153.0",
 		"gpt-6.2-astra": "0.166.0",
 		"gpt-6.2-sol":   "0.166.0",
+		"gpt-6.3-astra": "0.177.0",
 	}, versions)
 
 	// Returned map must be a defensive copy.
