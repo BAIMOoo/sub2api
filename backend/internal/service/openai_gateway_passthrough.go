@@ -153,7 +153,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 	if account != nil && account.IsOpenAI() && isOfficialOpenAIUpstreamAccount(account) {
 		if currentModel := firstNonEmpty(strings.TrimSpace(gjson.GetBytes(body, "model").String()), reqModel); openai.GPT63ModelID(currentModel) != "" {
-			resolvedModel := NormalizeOpenAICompatRequestedModel(currentModel)
+			resolvedModel := normalizeOpenAIModelForUpstream(account, currentModel)
 			if resolvedModel != "" && resolvedModel != currentModel {
 				nextBody, setErr := sjson.SetBytes(body, "model", resolvedModel)
 				if setErr != nil {

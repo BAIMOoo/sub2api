@@ -10,8 +10,10 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type openAICompactFallbackSignal struct {
@@ -281,12 +283,24 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetryWithContext(
 		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
 		return currentBody, "", false, nil
 	}
-	fallbackModel := s.resolveOpenAICompactFallbackModel(account, requestedModel)
+	rawFallbackModel := s.resolveOpenAICompactFallbackModel(account, requestedModel)
+	fallbackModel := rawFallbackModel
 	currentModel := strings.TrimSpace(gjson.GetBytes(currentBody, "model").String())
+	if openai.GPT63ModelID(fallbackModel) != "" {
+		fallbackModel = normalizeOpenAIModelForUpstream(account, fallbackModel)
+		currentModel = normalizeOpenAIModelForUpstream(account, currentModel)
+	}
 	if fallbackModel == "" || strings.EqualFold(fallbackModel, currentModel) {
 		return currentBody, "", false, nil
 	}
 	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
+	if fallbackEffort := resolveGPT63LocalEffortSuffix(rawFallbackModel); fallbackEffort != "" && !hasExplicitOpenAIResponsesReasoningConfig(retryBody) {
+		var err error
+		retryBody, err = sjson.SetBytes(retryBody, "reasoning.effort", fallbackEffort)
+		if err != nil {
+			return currentBody, "", false, err
+		}
+	}
 	retryBody, removedControls, err := normalizeGPT63ResponsesRequestWithRemoved(retryBody, fallbackModel)
 	if err != nil {
 		return currentBody, "", false, nil

@@ -1679,6 +1679,94 @@ func TestGPT63StrictEffortAllowlistRejectsUnknownAndNestedAuto(t *testing.T) {
 	require.NoError(t, validateGPT61RawEffort([]byte(`{"model":"gpt-6.3-astra","input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`), model))
 }
 
+// R3 B7 regression: OpenAI API-key passthrough admission must use the same
+// effective model that is written to the wire for GPT-6.3 local suffixes.
+func TestGPT63PassthroughAstraChannelAdmissionMatchesWireModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(66)
+
+	account := &Account{
+		ID: 66, Name: "official-astra-passthrough", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID},
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+		Extra:       map[string]any{"openai_passthrough": true},
+	}
+	channelSvc := newTestChannelService(makeStandardRepo(Channel{
+		ID: 1, Status: StatusActive, GroupIDs: []int64{groupID},
+		RestrictModels: true, BillingModelSource: BillingModelSourceUpstream,
+		ModelPricing: []ChannelModelPricing{{Platform: PlatformOpenAI, Models: []string{"gpt-6.3-astra"}}},
+	}, map[int64]string{groupID: PlatformOpenAI}))
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"resp_astra","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:            rawChatCompletionsTestConfig(),
+		accountRepo:    stubOpenAIAccountRepo{accounts: []Account{*account}},
+		channelService: channelSvc,
+		httpUpstream:   upstream,
+	}
+
+	selected, err := svc.SelectAccountForModelWithExclusions(context.Background(), &groupID, "", "gpt-6.3-astra-max", nil)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	require.Equal(t, account.ID, selected.ID)
+
+	body := []byte(`{"model":"gpt-6.3-astra-max","input":"hi"}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	result, err := svc.Forward(context.Background(), c, selected, body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.bodies, 1)
+	require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Equal(t, "max", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+	require.Equal(t, "gpt-6.3-astra", result.UpstreamModel)
+}
+
+// R3 B7 regression: a compact fallback with the same normalized wire model is
+// not a model switch and must not trigger another upstream request.
+func TestGPT63PassthroughCompactSameEffectiveModelDoesNotRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := &Account{
+		ID: 67, Name: "official-compact-passthrough", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true, Concurrency: 1,
+		Credentials: map[string]any{
+			"api_key": "sk-test", "base_url": "https://api.openai.com/v1",
+			"compact_model_mapping": map[string]any{"gpt-5.5": "gpt-6.3-astra-max"},
+		},
+		Extra: map[string]any{"openai_passthrough": true},
+	}
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)),
+		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"resp_unexpected_retry","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+		},
+	}}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	body := []byte(`{"model":"gpt-5.5","stream":false,"input":[{"role":"user","content":"compact"}]}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+	require.Error(t, err)
+	require.Nil(t, result)
+	require.Len(t, upstream.bodies, 1)
+	require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.bodies[0], "model").String())
+	require.Equal(t, "max", gjson.GetBytes(upstream.bodies[0], "reasoning.effort").String())
+}
+
 // B7 regression: official OpenAI API Key and OAuth passthrough (HTTP and WS
 // first + follow-up frames) must resolve local GPT-6.3 effort/compact suffixes
 // without rewriting third-party relay vendor-namespaced models (N4).
