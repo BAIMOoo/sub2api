@@ -12,7 +12,8 @@ import time
 
 MAX_BODY = 2 << 20
 PUBLIC_HEADERS = {'content-encoding', 'content-type', 'content-length', 'host',
-                  'version', 'originator', 'x-openai-internal-codex-responses-lite', 'accept'}
+                  'version', 'originator', 'x-openai-internal-codex-responses-lite', 'accept',
+                  'x-codex-exclude-stream-fields', 'x-codex-exclude'}
 SECRET_HEADERS = {'authorization', 'cookie', 'chatgpt-account-id', 'proxy-authorization'}
 PUBLIC_INPUT_ITEM_TYPES = {
     'additional_tools', 'assistant', 'compaction', 'compaction_summary',
@@ -154,7 +155,9 @@ def http_evidence(secret, method, path, pairs, body, wire_size, source):
             checks['metadata_session_matches'] = bool(cache) and meta.get('session_id') == cache
             checks['metadata_thread_matches'] = meta.get('thread_id') == plain.get('thread-id')
             checks['window_matches'] = meta.get('x-codex-window-id') == plain.get('x-codex-window-id')
-    for key in ('session-id', 'thread-id', 'x-codex-window-id'):
+            if 'x-codex-installation-id' in plain:
+                checks['metadata_installation_matches'] = meta.get('x-codex-installation-id') == plain.get('x-codex-installation-id')
+    for key in ('session-id', 'thread-id', 'x-codex-window-id', 'x-codex-installation-id'):
         if key in plain:
             formats[key] = identity_format(plain[key])
     evidence = {'method': method, 'path': path, 'header_order': [k for k, _ in pairs],
@@ -318,7 +321,7 @@ def compare_replay(native, gateway):
         # Scoped identities and compressed byte counts are deliberately dynamic.
         # Presence/order, identity formats and relationships remain checked.
         for key in ('session-id', 'thread-id', 'x-codex-window-id', 'x-client-request-id',
-                    'x-codex-turn-metadata', 'content-length'):
+                    'x-codex-installation-id', 'x-codex-turn-metadata', 'content-length'):
             if key in values:
                 values[key] = '<dynamic>'
         if use_ua_contract and 'user-agent' in values:

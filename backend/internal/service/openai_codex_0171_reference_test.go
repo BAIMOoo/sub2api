@@ -21,16 +21,14 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// TestCodex0171HTTPWireReference verifies backward compatibility for callers
+// targeting the superseded 0.171.0 reference: zstd framing and body layouts stay
+// lossless while outbound HTTP headers upgrade to the pinned 0.177.3 contract.
 func TestCodex0171HTTPWireReference(t *testing.T) {
 	raw, err := os.ReadFile("testdata/codex_exec_0171_linux_amd64/http.json")
 	require.NoError(t, err)
 	var ref struct {
-		RequestLine             string            `json:"request_line"`
-		Headers                 map[string]string `json:"headers"`
-		StandardOrder           []string          `json:"standard_and_compact_order"`
-		LiteOrder               []string          `json:"lite_order"`
-		StandardWithCookieOrder []string          `json:"standard_with_cookie_order"`
-		ZstdHeaderHex           string            `json:"zstd_header_hex"`
+		ZstdHeaderHex string `json:"zstd_header_hex"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &ref))
 	frameHeader, err := hex.DecodeString(ref.ZstdHeaderHex)
@@ -65,7 +63,9 @@ func TestCodex0171HTTPWireReference(t *testing.T) {
 			setCodexHTTPTestMode(account, "gpt-5.5", tc.lite)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(input))
-			c.Request.Header.Set("User-Agent", "noncodex-harness/1")
+			c.Request.Header.Set("User-Agent", "codex_exec/0.171.0 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.171.0)")
+			c.Request.Header.Set("version", "0.171.0")
+			c.Request.Header.Set("originator", "codex_exec")
 			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
 			upstream := &codexHTTPTransportRecorder{httpUpstreamRecorder: httpUpstreamRecorder{
 				resp: &http.Response{
@@ -94,25 +94,20 @@ func TestCodex0171HTTPWireReference(t *testing.T) {
 			head, encoded, found := bytes.Cut(wire.buf.Bytes(), []byte("\r\n\r\n"))
 			require.True(t, found)
 			lines := strings.Split(string(head), "\r\n")
-			require.Equal(t, ref.RequestLine, lines[0])
-			headerNames := make([]string, 0, len(lines)-1)
 			headers := make(map[string]string, len(lines)-1)
 			for _, line := range lines[1:] {
 				name, value, found := strings.Cut(line, ": ")
 				require.True(t, found, line)
-				headerNames = append(headerNames, name)
 				headers[name] = value
 			}
-			wantOrder := ref.StandardOrder
-			if tc.cookie {
-				wantOrder = ref.StandardWithCookieOrder
-			} else if tc.lite {
-				wantOrder = ref.LiteOrder
+			require.Equal(t, codexExecHTTPVersion, headers["version"])
+			require.Equal(t, codexExecHTTPUserAgent(), headers["user-agent"])
+			require.Equal(t, codexExecHTTPExcludeStreamFields, headers["x-codex-exclude-stream-fields"])
+			require.Equal(t, codexExecHTTPExclude, headers["x-codex-exclude"])
+			require.NotEmpty(t, headers["x-codex-installation-id"])
+			require.Equal(t, codexExecHTTPAcceptEncoding, headers["accept-encoding"])
+			if tc.lite {
 				require.Equal(t, "true", headers[strings.ToLower(responsesLiteHeader)])
-			}
-			require.Equal(t, wantOrder, headerNames)
-			for name, value := range ref.Headers {
-				require.Equal(t, value, headers[name], name)
 			}
 			require.Equal(t, strconv.Itoa(len(encoded)), headers["content-length"])
 			require.True(t, bytes.HasPrefix(encoded, frameHeader), "fixed zstd frame header changed")
@@ -124,7 +119,7 @@ func TestCodex0171HTTPWireReference(t *testing.T) {
 			require.Contains(t, string(decoded), "caller task")
 			require.Contains(t, string(decoded), "caller history")
 			require.Equal(t, compact, HasCompactionTriggerInInput(decoded))
-			require.False(t, gjson.GetBytes(decoded, "instructions").Exists(), "codex exec 0.171.0 never sends top-level instructions")
+			require.False(t, gjson.GetBytes(decoded, "instructions").Exists(), "fixed HTTP contract omits top-level instructions")
 			if tc.lite {
 				require.False(t, gjson.GetBytes(decoded, "tools").Exists(), "Lite mode never sends top-level tools")
 				if tc.tools {

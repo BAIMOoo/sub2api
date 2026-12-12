@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	codexExecHTTPVersion        = "0.171.0"
-	codexExecHTTPAcceptEncoding = "zstd,gzip"
+	codexExecHTTPVersion             = "0.177.3"
+	codexExecHTTPAcceptEncoding      = "zstd,gzip"
+	codexExecHTTPExcludeStreamFields = "delta.sequence_number,reasoning.added.encrypted_content"
+	codexExecHTTPExclude             = "tools,usage.attribution"
 )
 
 type codexHTTPPolicy uint8

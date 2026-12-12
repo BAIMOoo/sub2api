@@ -110,7 +110,7 @@ func TestRateLimitService_HandleUpstreamError_CodexFixedHTTPVersionLagFromBundle
 	require.Equal(t, "0.166.0", minVersion)
 	require.Equal(t, "bundled_manifest", source)
 	require.True(t, codexVersionLagsRequirement("0.158.0", minVersion))
-	require.False(t, codexVersionLagsRequirement("0.171.0", minVersion))
+	require.False(t, codexVersionLagsRequirement("0.177.3", minVersion))
 
 	// Simulate a pinned egress version below 0.166.0 so HandleUpstreamError
 	// unconditionally exercises the bundled_manifest skip path without an account snapshot.
@@ -184,14 +184,39 @@ func TestRateLimitService_HandleUpstreamError_CodexVersionLagSkipsTempUnschedula
 	require.Empty(t, repo.modelRateLimitCalls)
 	require.Zero(t, repo.tempCalls)
 
-	// Known version-lag 400 with effort/prefixed alias (Guard 2) must also bypass temp_unschedulable_rules.
-	for _, alias := range []string{"gpt-6.9-future-high", "openai/gpt-6.9-future"} {
+	// Known version-lag 400 with effort/dated/prefixed alias (Guard 2) must also bypass temp_unschedulable_rules.
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{
+		Source:   "upstream",
+		SyncedAt: time.Now().UTC().Format(time.RFC3339),
+		Models: map[string]UpstreamModelMetadata{
+			"gpt-6.9-future": {
+				ID:                   "gpt-6.9-future",
+				MinimalClientVersion: "0.999.0",
+			},
+			"gpt-6.3-astra": {
+				ID:                   "gpt-6.3-astra",
+				MinimalClientVersion: "0.999.0",
+			},
+		},
+	})
+	for _, alias := range []string{
+		"gpt-6.9-future-high",
+		"openai/gpt-6.9-future",
+		"gpt-6.3-astra",
+		"gpt-6.3-astra-2026-12-11",
+		"gpt-6.3-astra-2026-12-11-high",
+		"gpt-6.3-astra-persistent",
+		"openai/gpt-6.3-astra-2026-12-11-openai-compact",
+	} {
+		minVer, src := codexModelMinimalClientVersion(account, alias, "")
+		require.Equal(t, "0.999.0", minVer, alias)
+		require.Equal(t, "account_metadata", src, alias)
 		handled = svc.HandleUpstreamError(
 			withCodexFixedHTTPEgress(context.Background()),
 			account,
 			http.StatusBadRequest,
 			http.Header{},
-			[]byte(`{"detail":"The 'gpt-6.9-future' model is not supported when using Codex with a ChatGPT account."}`),
+			[]byte(`{"detail":"The requested model is not supported when using Codex with a ChatGPT account."}`),
 			alias,
 		)
 		require.False(t, handled, alias)

@@ -137,7 +137,9 @@ def gateway(cfg, run, sample, expires, path, body, pairs=()):
         raise ValueError('loopback_gateway_required')
     headers = {k: v for k, v in pairs if k.lower() not in {
         'authorization', 'cookie', 'chatgpt-account-id', 'proxy-authorization', 'host',
-        'content-length', 'content-type', 'content-encoding', 'connection', 'transfer-encoding', 'x-sub2api-alignment'}}
+        'content-length', 'content-type', 'content-encoding', 'connection', 'transfer-encoding',
+        'x-sub2api-alignment', 'x-codex-exclude-stream-fields', 'x-codex-exclude',
+        'x-codex-installation-id'}}
     headers.update({'Authorization': 'Bearer ' + cfg['gateway_key'], 'Content-Type': 'application/json',
                     'X-Sub2API-Alignment': ticket(cfg['secret'], run, sample, expires)})
     remaining = expires - time.time()

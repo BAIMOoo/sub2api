@@ -1,6 +1,6 @@
 # BAIMOoo Sub2API Fork 合约
 
-最后确认日期：2026-11-24。
+最后确认日期：2026-12-12。
 
 本文记录 fork 所有者已经确认的意图，供新会话、评审和上游合并使用。它有意与实现状态分开：写在这里的需求，不代表 `main` 已经实现。
 
@@ -8,13 +8,13 @@
 
 ## 核心产品需求
 
-对于 Codex 和 ChatGPT 账号通道，任意调用方都应能通过直接 HTTP 入口提交自己的 agent 任务。Sub2API 必须保留调用方的任务、指令、历史、推理状态、工具和工具结果，再发出固定的官方 `codex exec 0.171.0` HTTP 出站约定：
+对于 Codex 和 ChatGPT 账号通道，任意调用方都应能通过直接 HTTP 入口提交自己的 agent 任务。Sub2API 必须保留调用方的任务、指令、历史、推理状态、工具和工具结果，再发出固定的官方 `codex exec 0.177.3` HTTP 出站约定：
 
 ```text
 任意 agent harness
   -> Sub2API 直接 HTTP
   -> Codex 和 ChatGPT 账号通道
-  -> codex_exec 0.171.0 / Linux x86_64
+  -> codex_exec 0.177.3 / Linux x86_64
 ```
 
 调用方无需自报为 Codex。目标是统一**出站模型请求**，而不是用 Codex 工作区替换调用方的提示词或工具体系。
@@ -26,34 +26,34 @@
 | 入站范围 | 直接 HTTP 的 Responses、Chat Completions、Messages、透传和 compact，包括未被识别的 agent harness，以及没有 Codex User-Agent 的调用方。 |
 | 上游范围 | Codex 和 ChatGPT 账号协议：OAuth、PAT 和 SetupToken。直连 OpenAI API Key 与第三方上游继续使用各自约定。 |
 | 客户端身份 | 不再将 Codex UA 或 `codex_cli_only` 作为准入条件。保留正常的 API Key 鉴权、额度、账号、分组与权限检查。 |
-| 出站身份 | 由服务端决定目标身份。本合约将 HTTP 出站固定为 `codex exec 0.171.0 / Linux x86_64`（Pinned Egress Version）；入站版本、账号手动身份、模型元数据与自动版本发现都不能改变它。 |
+| 出站身份 | 由服务端决定目标身份。本合约将 HTTP 出站固定为 `codex exec 0.177.3 / Linux x86_64`（Pinned Egress Version）；入站版本、账号手动身份、模型元数据与自动版本发现都不能改变它。 |
 | 版本滞后门禁 | Pinned Egress Version 必须由人工显式批准静态升级，同时通过自动化单测与离线对齐 CI 硬门禁强制约束其始终不低于仓内所有内置 Codex 模型清单声明的 Model Minimal Client Version。 |
 | 400 防误杀 | 明示客户端版本过旧/不支持的 Codex 上游 `400` 不得触发 30 分钟 per-model 冷却或切号重试；在直接 HTTP 固定出站模式下，当账号已同步元数据或内置模型清单声明的 Model Minimal Client Version 已高于当前 Pinned Egress Version 时，即使 `400` 正文命中套餐受限短语也跳过冷却与切号并记录结构化告警日志，防止号池被误冷却并放大为 `429`。真实套餐受限 `400` 保留原有冷却与切号行为。 |
 | 任务语义 | 保留指令、历史、受支持的推理字段、内部元数据、工具声明、工具参数与结果、ID 以及跨轮引用。不得静默删除或截短任务内容；无法无损转换时必须返回明确的不兼容错误。 |
 | 生成控制 | 不支持的长度、采样、温度或停止控制可以忽略，但必须记录字段名。该例外不能用于修改提示词、历史、工具或结果。 |
-| Standard / Lite | 根据最终账号和模型能力选择，并严格对齐 `codex exec 0.171.0` 正文布局：Standard 模式省略顶层 `instructions`（非空指令作为 `input` 开头的 `developer` message，保留顶层 `tools`），Lite 模式无工具声明时不插入空的 `additional_tools` 载体。能力未知时保留请求声明的模式，未声明则默认 Standard，并记录 `alignment_status=unverified`。结构性回退不代表通过对齐。 |
-| 传输 | 校验固定身份、有序 HTTP 头（严格以 `0.171.0` Linux x86_64 实采结果为准；保持 `DisableCompression` 防止 Go 隐式注入 `Accept-Encoding: gzip`，并通过既有响应解压层安全处理 `gzip`/`zstd` 流式 SSE 与 4xx/5xx 错误体）、正文布局、zstd 格式与解压后内容，以及官方原生 TLS 指纹。已知传输不兼容时必须失败关闭，不得静默回退到普通 Go TLS、其他版本或插件传输。 |
+| Standard / Lite | 根据最终账号和模型能力选择，并严格对齐 `codex exec 0.177.3` 正文布局：Standard 模式省略顶层 `instructions`（非空指令作为 `input` 开头的 `developer` message，保留顶层 `tools`），Lite 模式无工具声明时不插入空的 `additional_tools` 载体；合法允许并无损保留带 `reasoning.summary` 场景的 `stream_options`（如 `{"reasoning_summary_delivery":"sequential_cutoff"}`），不再强注入 `client_metadata.mcp_attribution`。能力未知时保留请求声明的模式，未声明则默认 Standard，并记录 `alignment_status=unverified`。结构性回退不代表通过对齐。 |
+| 传输 | 校验固定身份、有序 HTTP 头（严格以 `0.177.3` Linux x86_64 实采结果为准，含 `x-codex-exclude-stream-fields`、`x-codex-exclude`、`x-codex-installation-id` 与 `accept-encoding: zstd,gzip`；保持 `DisableCompression` 防止 Go 隐式注入 `Accept-Encoding: gzip`，并通过既有响应解压层安全处理 `gzip`/`zstd` 流式 SSE 与 4xx/5xx 错误体）、正文布局、zstd 格式与解压后内容，以及官方原生 TLS 指纹。已知传输不兼容时必须失败关闭，不得静默回退到普通 Go TLS、其他版本或插件传输。 |
 | 证据 | 接受分层证据：原生 TLS 可与 HTTP、正文、压缩分开采集。必须记录来源和边界，不得将两次独立采集声称为一次完整原生交易。证据缺失只能是 `unverified`，不能是 `pass`。 |
 | 真实账号 | 对每种实际可用的凭据类型做真实验证。OAuth、PAT、SetupToken 仍是必需实现范围；暂时没有可用账号的类型必须自动化测试并标记为未实测。 |
 | WebSocket | 完整 WebSocket 入站链路（包括 WS→HTTP 桥接）与上游编译期兜底版本常量（`0.146.0`）使用上游行为。fork 的 Codex HTTP 身份、Cookie、TLS profile 和正文传输不得泄漏进这条链路。上游自身的 WS 问题等待上游修复。 |
-| compact | 在保留兼容 HTTP 入口的同时使用官方 `0.171.0` 出站行为（`remote_compaction_v2` + `compaction_trigger`）。不得假设旧 `/responses/compact` 上游端点仍然存在。 |
+| compact | 在保留兼容 HTTP 入口的同时使用官方 `0.177.3` 出站行为（`remote_compaction_v2` + `compaction_trigger`）。不得假设旧 `/responses/compact` 上游端点仍然存在。 |
 
-### 2026-11-19 与 2026-11-24 评审决策
+### 2026-11-19、2026-11-24 与 2026-12-12 评审决策
 
 | 问题 | 最终决策 |
 | --- | --- |
-| 固定出站范围 | 所有 Codex/ChatGPT 账号通道的直接 HTTP 入口都统一使用官方 `codex_exec 0.171.0` 契约，不保留 Responses-only 例外。 |
+| 固定出站范围 | 所有 Codex/ChatGPT 账号通道的直接 HTTP 入口都统一使用官方 `codex_exec 0.177.3` 契约，不保留 Responses-only 例外。 |
 | `codex_cli_only` | fork 可以移除 Codex/ChatGPT 直接 HTTP 路径上的 `codex_cli_only` 准入逻辑，任何 agent harness 都不再因 UA/originator 被拒绝；正常 API Key、额度、分组及权限校验仍保留。 |
-| 传输策略 | Codex/ChatGPT 直接 HTTP 强制使用固定 TLS 指纹、实采 HTTP 头序（含 `0.171.0` 实采确认的 `accept-encoding` 策略，同时保持 `DisableCompression` 禁用 Go 隐式 gzip）、zstd 和相关传输规则。账号旧覆盖、关闭开关或插件只要不能证明保持该契约，就明确返回配置不兼容错误，不得静默回退。 |
-| Standard / Lite | 由 Sub2API 根据最终账号和模型能力自动选择请求排版并对齐 `0.171.0` 正文布局（Standard 省略顶层 `instructions` 并将非空指令置于 `input` 开头 `developer` message、保留顶层 `tools`；Lite 无工具时不插入空 `additional_tools` 载体）。能力未知时沿用已有声明或默认 Standard 继续发送，并记录 `alignment_status=unverified`；不得将该结构性回退视为对齐通过。 |
+| 传输策略 | Codex/ChatGPT 直接 HTTP 强制使用固定 TLS 指纹、实采 HTTP 头序（含 `0.177.3` 实采确认的 `x-codex-exclude-stream-fields`、`x-codex-exclude`、`x-codex-installation-id` 与 `accept-encoding: zstd,gzip` 策略，同时保持 `DisableCompression` 禁用 Go 隐式 gzip）、zstd 和相关传输规则。账号旧覆盖、关闭开关或插件只要不能证明保持该契约，就明确返回配置不兼容错误，不得静默回退。 |
+| Standard / Lite | 由 Sub2API 根据最终账号和模型能力自动选择请求排版并对齐 `0.177.3` 正文布局（Standard 省略顶层 `instructions` 并将非空指令置于 `input` 开头 `developer` message、保留顶层 `tools`；Lite 无工具时不插入空 `additional_tools` 载体；允许并无损保留 `stream_options`，不再强注入 `mcp_attribution`）。能力未知时沿用已有声明或默认 Standard 继续发送，并记录 `alignment_status=unverified`；不得将该结构性回退视为对齐通过。 |
 | 版本滞后门禁与 400 防误杀 | Pinned Egress Version 维持人工静态批准升级，不允许运行时根据模型元数据或版本自动发现静默抬升；新增单测与离线对齐 CI 硬门禁阻断 Pinned Egress Version 低于仓内任一内置模型 `minimal_client_version`。同时对明示客户端版本过旧的 `400` 及固定直接 HTTP 下已知版本滞后的套餐短语 `400` 免除 30 分钟 per-model 冷却与切号，防止全池误冷却放大成 `429`。 |
-| compact | 保留客户端 `/v1/responses/compact` 兼容入口，但最终出站只使用官方 `codex exec 0.171.0` 支持的远程压缩流程；不得依赖或假设旧 `/responses/compact` 上游端点仍然存在。 |
+| compact | 保留客户端 `/v1/responses/compact` 兼容入口，但最终出站只使用官方 `codex exec 0.177.3` 支持的远程压缩流程；不得依赖或假设旧 `/responses/compact` 上游端点仍然存在。 |
 | 内容注入 | Codex/ChatGPT 直接 HTTP 路径删除强制提示模板、todo guard 及其他服务端自动追加的任务内容或工具；最终只转换并发送调用方明确提交的语义。 |
 | 无损转换 | 任务内容、工具参数及跨轮 ID 无法无损转换时必须返回明确的 400 不兼容错误。只有 Codex 不支持的长度、采样、温度、停止词等生成控制可忽略并记录字段名。 |
 | WebSocket 边界 | 完整客户端 WS 入口（包括 WS→HTTP 桥接）与上游编译期兜底版本常量（`0.146.0`）全部使用上游实现和上游问题策略；固定 HTTP 出站逻辑、HTTP 账号 Cookie、TLS profile 及正文处理不得进入 WS 链路。 |
 | 认证类型验收 | OAuth、PAT、SetupToken 均属于必需实现范围。真实验收覆盖当前实际可用的凭据类型；没有真实账号的类型保留自动化测试，并在报告中明确标记“未实测”，不得声称已完成真实验证。 |
 | 证据边界 | CI、单元测试、离线 HTTP 对齐与独立原生 TLS ClientHello 采集通过只证明各自检查通过；真实供应商、生产数据库升级（保留 `schema_migrations=306`）、部署验收必须分别取得独立证据，不得用其中一种结果替代其他结论。 |
-| 三节点发版与监控切换 | 严禁覆写或重打已发布的 `v0.2.24` tag；合入 `main`、发布新版本 tag（如 `v0.2.25`）与停机从 `v0.2.23`（`schema_migrations=306`）升级生产为三个独立人工批准节点。宿主机私有 `codex-alignment` 配置中的 Approved Alignment Baseline 仅在生产部署验收通过后显式切换至 `0.171.0`。 |
+| 三节点发版与监控切换 | 严禁覆写或重打已发布的 tag；合入 `main`、发布新版本 tag 与停机升级生产为三个独立人工批准节点。宿主机私有 `codex-alignment` 配置中的 Approved Alignment Baseline 仅在候选合入并完成生产部署验收后显式切换至 `0.177.3`。 |
 | 扣费合并队列 | 该资源安全问题已确认来自固定上游实现 `2af3f1e15`（上游提交 `2101f4f94`），当前 fork `main` 未做额外改动。按上游问题处理，等待上游修复，不在 fork 中单独改；合入上游修复时必须重新验证有界队列、过载行为、关闭流程和并发安全。此决策只说明归属和处理顺序，不表示风险已解决。 |
 
 ## 其他 Fork 不变量
@@ -83,12 +83,13 @@
 
 本节仅记录状态，不构成需求。
 
-| 项目 | 2026-11-24 状态 |
+| 项目 | 截至 2026-12-12 状态 |
 | --- | --- |
-| 当前 `main` | 已包含固定直接 HTTP `codex_exec 0.171.0 / Linux x86_64` 出站（`v0.2.25`）、显式 `direct_egress` 对齐监控（`v0.2.26`），并已获所有者批准合入探针多账号白名单 `account_ids` 与 Linux 发行版 `user_agent_contract`（来源分支 `codex/alignment-multi-account-and-ua` @ `d6238795f`，已通过全套远端 CI）；进入 `v0.2.27` 发布流程。 |
-| 当前生产运行态 | 已完成停机升级并运行 `v0.2.26`（PostgreSQL `schema_migrations=306`，镜像 `ghcr.io/baimooo/sub2api@sha256:6c8be563c831ba718484e6ce17ae75f758c0f288409ec87c162f8a242d20d232`，公网、内部与直连探针验收通过）；待所有者单独批准后再停机升级到 `v0.2.27` 并放开 `account_ids: [8, 9]`。 |
+| 当前 `main` | 已包含固定直接 HTTP `codex_exec 0.171.0 / Linux x86_64` 出站（`v0.2.25`）、显式 `direct_egress` 对齐监控（`v0.2.26`）与探针多账号白名单 `account_ids` / `user_agent_contract`（`v0.2.27` 链路）。尚未合入 `0.177.3` 与 `gpt-6.3-astra` 变更。 |
+| 候选分支 `codex/p2a-0177-contract`（未合入 `main` / 未上线生产） | 仅在当前候选分支完成 `0.177.3` 固定直接 HTTP 出站基线代码、参考夹具与单包离线门禁（`version=0.177.3`、`x-codex-exclude-stream-fields`、`x-codex-exclude`、`x-codex-installation-id`、`stream_options` 无损透传及 Astra/dated alias 冷却守卫适配）；尚待与上游/GPT-6.3 Astra 目录工作（P2b）集成、远端 CI 及人工合入/发布审批。 |
+| 当前生产运行态 | 尚未升级到 `0.177.3`；生产仍维持已部署的 `0.171.0` 基线状态，具体运行版本号与数据库迁移 `schema_migrations=306` 以停机发版记录及宿主机快照为准。 |
 | fork 更新源、监控、Cookie、HTTP 回归、Desktop 覆盖与依赖加固 | 已在 `main`；后续合并继续保护。 |
-| 宿主机私有 `codex-alignment` Approved Alignment Baseline | 已切换至 `0.171.0` 并启用显式 `direct_egress: true` 与匹配 9 号账号的原生登录态，已跑通首轮直连 `acceptance`（`0.171.0` 命中 9 号账号的 3/3 轮正文/头序/压缩/TLS 均 0 差异）；待 `v0.2.27` 上线后切换 `observer.json` 为 `account_ids: [8, 9]` 并复验。 |
+| 宿主机私有 `codex-alignment` Approved Alignment Baseline | 保持原有已批准线上基线配置；不得在 `0.177.3` 合入 `main` 并完成生产发布验收前提前改写生产或监控基线。 |
 
 只有实现真正集成，且最终 `main` 的同一 SHA 已通过相关检查，才更新上表。
 

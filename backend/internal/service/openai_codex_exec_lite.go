@@ -7,7 +7,7 @@ import (
 )
 
 // canonicalizeCodexExecLiteRequest makes an already-normalized Responses Lite
-// request use the layout emitted by codex exec 0.171.0: base instructions are
+// request use the layout emitted by codex exec 0.177.3: base instructions are
 // developer messages, declared tools live in one input-prefix carrier, and
 // requests with no declared tools omit an empty additional_tools carrier.
 func canonicalizeCodexExecLiteRequest(reqBody map[string]any) (bool, error) {

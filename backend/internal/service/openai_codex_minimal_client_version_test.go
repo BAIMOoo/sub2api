@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -12,22 +13,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func validateCodexPinnedEgressFloors(pinned string, floors map[string]string) error {
+	for slug, rawMin := range floors {
+		minVer := NormalizeCodexClientVersion(rawMin)
+		if minVer == "" {
+			return fmt.Errorf("bundled model %s has invalid minimal_client_version %q", slug, rawMin)
+		}
+		if CompareVersions(pinned, minVer) < 0 {
+			return fmt.Errorf("pinned Codex egress version %s lags bundled model %s minimal_client_version %s", pinned, slug, minVer)
+		}
+	}
+	return nil
+}
+
 func TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions(t *testing.T) {
 	pinned := NormalizeCodexClientVersion(codexExecHTTPVersion)
 	require.NotEmpty(t, pinned, "pinned egress version must be a valid Codex client version")
-	require.Equal(t, "0.171.0", pinned)
+	require.Equal(t, "0.177.3", pinned)
 
 	bundled := openai.BundledCodexModelMinimalClientVersions()
 	require.NotEmpty(t, bundled, "expected embedded Codex model manifests to declare minimal_client_version")
+	require.NoError(t, validateCodexPinnedEgressFloors(pinned, bundled))
 
-	for slug, rawMin := range bundled {
-		minVer := NormalizeCodexClientVersion(rawMin)
-		require.NotEmpty(t, minVer, "bundled model %s has invalid minimal_client_version %q", slug, rawMin)
-		require.GreaterOrEqual(t, CompareVersions(pinned, minVer), 0,
-			"pinned Codex egress version %s lags bundled model %s minimal_client_version %s",
-			pinned, slug, minVer,
-		)
-	}
+	bundled["synthetic-future-model"] = "0.177.4"
+	require.ErrorContains(t, validateCodexPinnedEgressFloors(pinned, bundled), "0.177.4")
 }
 
 func TestCodexUpstreamFallbackVersionAndIsolationInvariants(t *testing.T) {
@@ -39,7 +48,7 @@ func TestCodexUpstreamFallbackVersionAndIsolationInvariants(t *testing.T) {
 	pinNativeHTTPTestIdentity(t)
 
 	// Direct OpenAI API-key and WebSocket accounts must never inherit the pinned
-	// 0.171.0 HTTP identity or accept-encoding header.
+	// 0.177.3 HTTP identity or accept-encoding header.
 	for _, tc := range []struct {
 		name      string
 		transport OpenAIClientTransport

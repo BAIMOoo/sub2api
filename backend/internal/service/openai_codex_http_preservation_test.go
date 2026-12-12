@@ -693,19 +693,68 @@ func TestCodexHTTPSyntheticIdentityUsesPinnedTimestamp(t *testing.T) {
 }
 
 func TestCodexHTTPRejectsUnsupportedNonGenerationFieldInsteadOfDeletingIt(t *testing.T) {
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	body := []byte(`{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}`)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
-	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
-	upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
-	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantParam string
+	}{
+		{
+			name:      "prompt_cache_retention",
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"prompt_cache_retention":"24h"}`,
+			wantParam: "request.prompt_cache_retention",
+		},
+		{
+			name:      "chat_style_stream_options",
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}`,
+			wantParam: "request.stream_options",
+		},
+		{
+			name:      "non_object_stream_options",
+			body:      `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"stream_options":"invalid"}`,
+			wantParam: "request.stream_options",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			body := []byte(tc.body)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 
-	_, err := svc.Forward(context.Background(), c, codexBodyEncodingTestAccount(2007), body)
-	require.Error(t, err)
-	require.Nil(t, upstream.lastReq)
-	require.Equal(t, http.StatusBadRequest, recorder.Code)
-	require.Equal(t, "request.stream_options", gjson.GetBytes(recorder.Body.Bytes(), "error.param").String())
+			_, err := svc.Forward(context.Background(), c, codexBodyEncodingTestAccount(2007), body)
+			require.Error(t, err)
+			require.Nil(t, upstream.lastReq)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.Equal(t, tc.wantParam, gjson.GetBytes(recorder.Body.Bytes(), "error.param").String())
+		})
+	}
+}
+
+func TestCodexHTTPPreservesReasoningSummaryStreamOptions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, passthrough := range []bool{false, true} {
+		t.Run("passthrough="+boolString(passthrough), func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			body := []byte(`{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}],"reasoning":{"effort":"medium","summary":"auto"},"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"}}`)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+			account := codexBodyEncodingTestAccount(2008)
+			account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+			setCodexHTTPTestMode(account, "gpt-5.5", false)
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+
+			_, err := svc.Forward(context.Background(), c, account, body)
+			require.Error(t, err)
+			require.NotNil(t, upstream.lastReq)
+			require.Equal(t, "auto", gjson.GetBytes(upstream.lastBody, "reasoning.summary").String())
+			require.Equal(t, "sequential_cutoff", gjson.GetBytes(upstream.lastBody, "stream_options.reasoning_summary_delivery").String())
+			require.False(t, gjson.GetBytes(upstream.lastBody, "client_metadata.mcp_attribution").Exists())
+		})
+	}
 }
 
 func TestCodexHTTPResponseRestoresCallerToolNameAndStreamMode(t *testing.T) {

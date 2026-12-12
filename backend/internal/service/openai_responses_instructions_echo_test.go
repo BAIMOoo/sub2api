@@ -136,7 +136,7 @@ func TestOpenAIGatewayService_OAuthPassthrough_CodexBlankInstructionsHandledPer0
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, http.StatusOK, rec.Code)
-			require.False(t, gjson.GetBytes(upstream.lastBody, "instructions").Exists(), "codex exec 0.171.0 omits blank top-level instructions")
+			require.False(t, gjson.GetBytes(upstream.lastBody, "instructions").Exists(), "codex exec 0.177.3 omits blank top-level instructions")
 			require.Len(t, gjson.GetBytes(upstream.lastBody, "input").Array(), 1, "blank instructions must not inject an empty developer message")
 			require.JSONEq(t, raw, sseResponseInstructions(t, rec.Body.String(), "response.completed").Raw)
 		})

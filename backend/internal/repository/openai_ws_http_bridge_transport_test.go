@@ -90,7 +90,7 @@ func TestOpenAIWSHTTPBridgeAndHTTPUseSeparateTransports(t *testing.T) {
 			require.False(t, service.IsOpenAIWSHTTPBridgeUpstream(direct.Context()))
 			require.Equal(t, service.HTTPUpstreamProfileCodexHTTP, service.HTTPUpstreamProfileFromContext(direct.Context()))
 			require.Equal(t, "codex_exec", direct.Header.Get("Originator"))
-			require.Equal(t, "0.171.0", direct.Header.Get("Version"))
+			require.Equal(t, "0.177.3", direct.Header.Get("Version"))
 			require.Equal(t, "zstd,gzip", direct.Header.Get("Accept-Encoding"))
 			require.Equal(t, "zstd", direct.Header.Get("Content-Encoding"))
 			require.Equal(t, "_cfuvid=test-http-only", origin.cookieAt(2))

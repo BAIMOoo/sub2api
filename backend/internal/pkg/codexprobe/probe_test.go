@@ -62,8 +62,8 @@ func testProbe(t *testing.T, limit int) (context.Context, Config) {
 
 func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 	ctx, cfg := testProbe(t, 1)
-	body := `{"input":"private prompt","prompt_cache_key":"session","client_metadata":{"session_id":"session","thread_id":"thread","x-codex-window-id":"window"},"unknown_field":"must remain visible"}`
-	head := fmt.Sprintf("POST /backend-api/codex/responses HTTP/1.1\r\nversion: 0.171.0\r\nauthorization: Bearer NEVER_SAVE_ME\r\ncookie: secret-cookie\r\nsession-id: session\r\nthread-id: thread\r\nx-codex-window-id: window\r\nhost: chatgpt.com\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n", len(body))
+	body := `{"input":"private prompt","prompt_cache_key":"session","client_metadata":{"session_id":"session","thread_id":"thread","x-codex-window-id":"window","x-codex-installation-id":"47143ab4-9c0e-46e5-861e-78e5d405d398"},"unknown_field":"must remain visible"}`
+	head := fmt.Sprintf("POST /backend-api/codex/responses HTTP/1.1\r\nversion: 0.177.3\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nauthorization: Bearer NEVER_SAVE_ME\r\ncookie: secret-cookie\r\nx-codex-installation-id: 47143ab4-9c0e-46e5-861e-78e5d405d398\r\nsession-id: session\r\nthread-id: thread\r\nx-codex-window-id: window\r\nhost: chatgpt.com\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n", len(body))
 	dst := &memoryConn{}
 	conn := WrapHTTP(ctx, dst)
 	wire := head + body
@@ -92,6 +92,17 @@ func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 	}
 	if !bytes.Contains(raw, []byte("unknown_field")) {
 		t.Fatal("silently dropped unknown field")
+	}
+	if !bytes.Contains(raw, []byte(`"x-codex-exclude":"tools,usage.attribution"`)) ||
+		!bytes.Contains(raw, []byte(`"x-codex-exclude-stream-fields":"delta.sequence_number,reasoning.added.encrypted_content"`)) {
+		t.Fatal("expected fixed exclude headers to stay unredacted")
+	}
+	if bytes.Contains(raw, []byte("47143ab4-9c0e-46e5-861e-78e5d405d398")) {
+		t.Fatal("persisted raw x-codex-installation-id")
+	}
+	if !bytes.Contains(raw, []byte(`"x-codex-installation-id":"uuid"`)) ||
+		!bytes.Contains(raw, []byte(`"metadata_installation_matches":true`)) {
+		t.Fatal("missing x-codex-installation-id format or metadata parity check")
 	}
 	// Simulate process-local counters being lost on restart.
 	p := FromContext(ctx)
@@ -307,21 +318,21 @@ func TestProbeAccountIDsAllowlist(t *testing.T) {
 }
 
 func TestProbeUserAgentContractCapture(t *testing.T) {
-	alpine := "codex_exec/0.171.0 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.171.0)"
-	ubuntu := "codex_exec/0.171.0 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.171.0)"
-	want := "codex_exec/0.171.0 (<linux-os>; x86_64) unknown (codex_exec; 0.171.0)"
+	alpine := "codex_exec/0.177.3 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.177.3)"
+	ubuntu := "codex_exec/0.177.3 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.177.3)"
+	want := "codex_exec/0.177.3 (<linux-os>; x86_64) unknown (codex_exec; 0.177.3)"
 	if got := userAgentContract(alpine); got != want {
 		t.Fatalf("alpine contract = %q, want %q", got, want)
 	}
 	if got := userAgentContract(ubuntu); got != want {
 		t.Fatalf("ubuntu contract = %q, want %q", got, want)
 	}
-	if got := userAgentContract("codex_exec/0.172.0 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.172.0)"); got == want {
+	if got := userAgentContract("codex_exec/0.178.0 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.178.0)"); got == want {
 		t.Fatal("different codex version collapsed into same contract")
 	}
 	for _, nonLinuxOrUnexpected := range []string{
-		"codex_exec/0.171.0 (macOS 15.1; x86_64) unknown (codex_exec; 0.171.0)",
-		"codex_exec/0.171.0 (Windows 11; x86_64) unknown (codex_exec; 0.171.0)",
+		"codex_exec/0.177.3 (macOS 15.1; x86_64) unknown (codex_exec; 0.177.3)",
+		"codex_exec/0.177.3 (Windows 11; x86_64) unknown (codex_exec; 0.177.3)",
 		"curl/8.7.1",
 		"",
 	} {

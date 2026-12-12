@@ -114,7 +114,8 @@ func (c *httpCapture) capture() error {
 		case "authorization", "cookie", "chatgpt-account-id", "proxy-authorization":
 			headers[lower] = "<redacted>"
 		case "content-encoding", "content-type", "content-length", "host", "version",
-			"originator", "x-openai-internal-codex-responses-lite", "accept":
+			"originator", "x-openai-internal-codex-responses-lite", "accept",
+			"x-codex-exclude-stream-fields", "x-codex-exclude":
 			headers[lower] = value
 		default:
 			headers[lower] = c.probe.opaque(value)
@@ -140,7 +141,7 @@ func (c *httpCapture) capture() error {
 	}
 	checks := map[string]bool{}
 	formats := map[string]string{}
-	for _, name := range []string{"session-id", "thread-id", "x-codex-window-id"} {
+	for _, name := range []string{"session-id", "thread-id", "x-codex-window-id", "x-codex-installation-id"} {
 		if value := c.request.Header.Get(name); value != "" {
 			formats[name] = identityFormat(value)
 		}
@@ -152,6 +153,9 @@ func (c *httpCapture) capture() error {
 			checks["metadata_session_matches"] = meta["session_id"] == cache && cache != ""
 			checks["metadata_thread_matches"] = meta["thread_id"] == c.request.Header.Get("thread-id")
 			checks["window_matches"] = meta["x-codex-window-id"] == c.request.Header.Get("x-codex-window-id")
+			if installHeader := c.request.Header.Get("x-codex-installation-id"); installHeader != "" {
+				checks["metadata_installation_matches"] = meta["x-codex-installation-id"] == installHeader
+			}
 		}
 	}
 	payload := map[string]any{

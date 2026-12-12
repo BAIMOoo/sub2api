@@ -79,8 +79,10 @@ func TestCodexNativeHTTPAndWSBridgeUseIndependentWireContracts(t *testing.T) {
 				require.NotEmpty(t, attemptBody)
 				require.Equal(t, codexExecHTTPUserAgent(), req.UserAgent())
 				require.Equal(t, codexExecHTTPVersion, req.Header.Get("version"))
+				require.Equal(t, codexExecHTTPExcludeStreamFields, req.Header.Get("x-codex-exclude-stream-fields"))
+				require.Equal(t, codexExecHTTPExclude, req.Header.Get("x-codex-exclude"))
 				require.Equal(t, "zstd", req.Header.Get("content-encoding"))
-				require.Empty(t, req.Header.Get("x-codex-installation-id"))
+				require.Equal(t, ids.installationID, req.Header.Get("x-codex-installation-id"))
 				require.Empty(t, req.Header.Get("session_id"))
 			} else {
 				require.False(t, fixed)

@@ -43,7 +43,7 @@ func TestOpenAIPassthroughForkInstructionsAreCallerOwned(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.NotNil(t, up.lastReq)
-			require.False(t, gjson.GetBytes(up.lastBody, "instructions").Exists(), "codex exec 0.171.0 omits top-level instructions")
+			require.False(t, gjson.GetBytes(up.lastBody, "instructions").Exists(), "codex exec 0.177.3 omits top-level instructions")
 			input := gjson.GetBytes(up.lastBody, "input").Array()
 			if tc.name == "present" {
 				require.Len(t, input, 2)

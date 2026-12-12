@@ -34,7 +34,7 @@ func pinNativeHTTPTestIdentity(t *testing.T) {
 func TestForward_CodexNativeHTTPToolContinuation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	pinNativeHTTPTestIdentity(t)
-	for _, version := range []string{"0.158.0", "0.163.0", "0.171.0"} {
+	for _, version := range []string{"0.158.0", "0.163.0", "0.171.0", "0.177.3"} {
 		for _, passthrough := range []bool{false, true} {
 			for _, compact := range []bool{false, true} {
 				for _, lite := range []bool{false, true} {

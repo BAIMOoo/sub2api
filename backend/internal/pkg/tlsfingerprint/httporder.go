@@ -52,8 +52,18 @@ type HTTPHeaderOrder struct {
 //     客户端固定发送 `accept-encoding: zstd,gzip`，位置固定在 `user-agent` 之后、
 //     `cookie` 与 `host` 之前。
 //
+//   - 2026-12-12：官方 codex-cli 0.177.3（Alpine Linux 3.24.4 x86_64 隔离实采，覆盖
+//     Standard / Standard+Summary / Lite / Astra Persistent / Compact V2 / Cookie /
+//     Turn-State 探针）：新增 3 个请求头并固定其相对位置：
+//     `x-codex-exclude-stream-fields` 紧随 `version` 之后（第 2 位）、
+//     `x-codex-exclude` 紧随其后（第 3 位）、
+//     `x-codex-installation-id` 位于 `x-codex-routing-hint` 之后与 `x-client-request-id` 之前；
+//     `x-codex-turn-state`、`x-openai-internal-codex-responses-lite`、`accept-encoding` 与
+//     `cookie` 的既有相对位置完全保持不变。
+//
 // 表外的头统一排在 host 之前、并保持它们原有的相对顺序——这是回退规则，
-// 目前尚无实测样本落在其上（曾经落在这里的 lite 头、turn-state 头与 accept-encoding 头现已按实测位置进表）。
+// 目前尚无实测样本落在其上（曾经落在这里的 lite 头、turn-state 头、accept-encoding 头与
+// 0.177.3 新增头现已按实测位置进表）。
 //
 // 另外，官方 HTTP/1.1 请求的头名**全部小写**（实测 4/4 样本，含 host 与
 // content-length；WebSocket 升级请求则是另一套写法，不适用本规则）。Go 写的是
@@ -68,12 +78,15 @@ func OpenAIResponsesHeaderOrder() *HTTPHeaderOrder {
 		Paths: []string{"/backend-api/codex/responses"},
 		Order: []string{
 			"version",
+			"x-codex-exclude-stream-fields",
+			"x-codex-exclude",
 			"x-codex-beta-features",
-			"x-codex-turn-state", // 仅当本次回合的服务端响应下发过这张票时出现，位置固定在此（第 3 位）
+			"x-codex-turn-state", // 仅当本次回合的服务端响应下发过这张票时出现，位置固定在 x-codex-beta-features 之后
 			"x-codex-window-id",
 			"x-codex-turn-metadata",
 			"x-openai-internal-codex-responses-lite", // 仅当官方模型的 use_responses_lite=true 时出现，位置固定在此
 			"x-codex-routing-hint",
+			"x-codex-installation-id",
 			"x-client-request-id",
 			"session-id",
 			"thread-id",
@@ -84,7 +97,7 @@ func OpenAIResponsesHeaderOrder() *HTTPHeaderOrder {
 			"chatgpt-account-id",
 			"originator",
 			"user-agent",
-			"accept-encoding", // 0.171.0 实采固定为 zstd,gzip，紧随 user-agent 之后、cookie 与 host 之前
+			"accept-encoding", // 0.171.0/0.177.3 实采固定为 zstd,gzip，紧随 user-agent 之后、cookie 与 host 之前
 			"cookie",          // 仅当客户端 cookie jar 里有 cookie 时出现，位置固定在 accept-encoding 与 host 之间
 			"host",
 			"content-length",

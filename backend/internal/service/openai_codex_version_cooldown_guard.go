@@ -185,16 +185,43 @@ func appendCodexModelLookupCandidates(candidates []string, seen map[string]struc
 	}
 	if normalized := normalizeCodexModel(trimmed); normalized != "" {
 		add(normalized)
-	}
-	// Strip known effort/compact suffixes (e.g. "gpt-6.9-future-high" -> "gpt-6.9-future")
-	// so unmapped effort aliases still resolve account-synced MinimalClientVersion.
-	if idx := strings.LastIndex(segment, "-"); idx > 0 && idx < len(segment)-1 {
-		suffix := strings.ToLower(segment[idx+1:])
-		if isKnownCodexModelSuffix(suffix) {
-			add(segment[:idx])
+		if canonical := canonicalizeOpenAIModelAliasSpelling(lastOpenAIModelSegment(normalized)); canonical != "" {
+			add(canonical)
 		}
 	}
+	// Iteratively strip known effort, compact, and YYYY-MM-DD snapshot suffixes
+	// (e.g. "gpt-6.3-astra-2026-12-11-high" -> "gpt-6.3-astra-2026-12-11" ->
+	// "gpt-6.3-astra") so dated snapshot and reasoning-effort aliases resolve
+	// both account-synced MinimalClientVersion and bundled descriptors without
+	// depending on hardcoded model prefix tables.
+	for base := segment; ; {
+		next, ok := stripTrailingCodexVersionLookupSuffix(base)
+		if !ok {
+			break
+		}
+		add(next)
+		base = next
+	}
 	return candidates
+}
+
+func stripTrailingCodexVersionLookupSuffix(model string) (string, bool) {
+	lower := strings.ToLower(model)
+	if strings.HasSuffix(lower, "-openai-compact") && len(model) > len("-openai-compact") {
+		return model[:len(model)-len("-openai-compact")], true
+	}
+	if len(model) > 11 && model[len(model)-11] == '-' && isCodexDateSuffix(model[len(model)-10:]) {
+		return model[:len(model)-11], true
+	}
+	idx := strings.LastIndexByte(model, '-')
+	if idx <= 0 || idx >= len(model)-1 {
+		return "", false
+	}
+	suffix := strings.ToLower(model[idx+1:])
+	if isKnownCodexModelSuffix(suffix) || suffix == "max" || suffix == "persistent" {
+		return model[:idx], true
+	}
+	return "", false
 }
 
 // codexModelMinimalClientVersion returns the highest known Model Minimal Client

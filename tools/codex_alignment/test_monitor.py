@@ -79,9 +79,9 @@ class EvidenceTests(unittest.TestCase):
             SECRET, 'POST', '/backend-api/codex/responses',
             [('Host', 'chatgpt.com'), ('session-id', identity), ('User-Agent', ua)],
             body, 45, src)
-        native = make('codex_exec/0.171.0 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.171.0)', 'native')
-        gateway_alpine = make('codex_exec/0.171.0 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.171.0)', 'gateway')
-        self.assertEqual(native['user_agent_contract'], 'codex_exec/0.171.0 (<linux-os>; x86_64) unknown (codex_exec; 0.171.0)')
+        native = make('codex_exec/0.177.3 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.177.3)', 'native')
+        gateway_alpine = make('codex_exec/0.177.3 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.177.3)', 'gateway')
+        self.assertEqual(native['user_agent_contract'], 'codex_exec/0.177.3 (<linux-os>; x86_64) unknown (codex_exec; 0.177.3)')
         self.assertEqual(native['user_agent_contract'], gateway_alpine['user_agent_contract'])
         self.assertNotIn('Ubuntu', json.dumps(native))
         self.assertNotIn('Alpine', json.dumps(gateway_alpine))
@@ -91,11 +91,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(any(p.startswith('$.user-agent') for p in same_contract['header_diff']))
 
         for drifted_ua in (
-            'codex_exec/0.172.0 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.172.0)',
-            'codex_exec/0.171.0 (Alpine Linux 3.24.4; aarch64) unknown (codex_exec; 0.171.0)',
-            'codex_exec/0.171.0 (Alpine Linux 3.24.4; x86_64) xterm (codex_exec; 0.171.0)',
-            'codex_exec/0.171.0 (macOS 15.1; x86_64) unknown (codex_exec; 0.171.0)',
-            'codex_cli_rs/0.171.0 (Alpine Linux 3.24.4; x86_64) unknown (codex_cli_rs; 0.171.0)',
+            'codex_exec/0.178.0 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.178.0)',
+            'codex_exec/0.177.3 (Alpine Linux 3.24.4; aarch64) unknown (codex_exec; 0.177.3)',
+            'codex_exec/0.177.3 (Alpine Linux 3.24.4; x86_64) xterm (codex_exec; 0.177.3)',
+            'codex_exec/0.177.3 (macOS 15.1; x86_64) unknown (codex_exec; 0.177.3)',
+            'codex_cli_rs/0.177.3 (Alpine Linux 3.24.4; x86_64) unknown (codex_cli_rs; 0.177.3)',
             'curl/8.7.1',
         ):
             res = compare_replay(native, make(drifted_ua, 'gateway'))
@@ -105,6 +105,48 @@ class EvidenceTests(unittest.TestCase):
         legacy_gateway = copy.deepcopy(gateway_alpine)
         legacy_gateway.pop('user_agent_contract', None)
         self.assertEqual(compare_replay(native, legacy_gateway)['status'], 'drift')
+
+    def test_0177_headers_installation_id_and_stream_options_comparison(self):
+        native_id = '11111111-1111-4111-8111-111111111111'
+        gw_id = '22222222-2222-4222-8222-222222222222'
+        install_native = '33333333-3333-4333-8333-333333333333'
+        install_gw = '44444444-4444-4444-8444-444444444444'
+        make = lambda sid, iid, summary_delivery, src: http_evidence(
+            SECRET, 'POST', '/backend-api/codex/responses',
+            [
+                ('version', '0.177.3'),
+                ('x-codex-exclude-stream-fields', 'delta.sequence_number,reasoning.added.encrypted_content'),
+                ('x-codex-exclude', 'tools,usage.attribution'),
+                ('x-codex-installation-id', iid),
+                ('session-id', sid),
+                ('host', 'chatgpt.com'),
+            ],
+            {
+                'model': 'gpt-5.5',
+                'prompt_cache_key': sid,
+                'stream_options': {'reasoning_summary_delivery': summary_delivery},
+                'client_metadata': {'session_id': sid, 'x-codex-installation-id': iid},
+                'input': [],
+            },
+            45,
+            src,
+        )
+        native_ev = make(native_id, install_native, 'sequential_cutoff', 'native')
+        gateway_ev = make(gw_id, install_gw, 'sequential_cutoff', 'gateway')
+        self.assertEqual(native_ev['headers']['x-codex-exclude'], 'tools,usage.attribution')
+        self.assertNotIn(install_native, json.dumps(native_ev))
+        self.assertEqual(native_ev['identity_formats']['x-codex-installation-id'], 'uuid')
+        self.assertTrue(gateway_ev['identity_checks']['metadata_installation_matches'])
+        passed = compare_replay(native_ev, gateway_ev)
+        self.assertEqual(passed['status'], 'pass')
+        self.assertEqual(passed['header_contract_diff'], [])
+
+        drifted_stream = make(gw_id, install_gw, 'immediate', 'gateway')
+        self.assertEqual(compare_replay(native_ev, drifted_stream)['status'], 'drift')
+
+        drifted_install_fmt = copy.deepcopy(gateway_ev)
+        drifted_install_fmt['identity_formats']['x-codex-installation-id'] = 'other:3'
+        self.assertEqual(compare_replay(native_ev, drifted_install_fmt)['status'], 'drift')
 
     def test_body_diff_identifies_reasoning_item_without_exposing_values(self):
         identity = '12345678-1234-1234-1234-123456789012'

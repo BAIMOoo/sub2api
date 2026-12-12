@@ -14,7 +14,10 @@ import (
 	"go.uber.org/zap"
 )
 
-const codexHTTPDeclaredModeKey = "codex_http_declared_mode"
+const (
+	codexHTTPDeclaredModeKey           = "codex_http_declared_mode"
+	codexHTTPPreservedStreamOptionsKey = "codex_http_preserved_stream_options"
+)
 
 type codexHTTPDeclaredMode struct {
 	declared bool
@@ -42,12 +45,14 @@ var codexHTTPUnsupportedFields = []string{
 	"user",
 	"prompt_cache_retention",
 	"safety_identifier",
-	"stream_options",
 }
 
 func prepareCodexHTTPIngress(c *gin.Context, account *Account, body []byte) ([]byte, error) {
 	if !codexHTTPPolicyForRequest(c, account).usesFixedExecContract() {
 		return body, nil
+	}
+	if c != nil {
+		c.Set(codexHTTPPreservedStreamOptionsKey, "")
 	}
 	if err := validateCodexHTTPIngressContent(body); err != nil {
 		writeCodexHTTPCompatibilityError(c, err)
@@ -83,6 +88,17 @@ func prepareCodexHTTPIngress(c *gin.Context, account *Account, body []byte) ([]b
 	} else if err := validateCodexHTTPChatHistory(body); err != nil {
 		writeCodexHTTPCompatibilityError(c, err)
 		return nil, err
+	}
+	if streamOptions, hasStreamOptions := request["stream_options"]; hasStreamOptions {
+		if err := validateCodexHTTPStreamOptions(streamOptions); err != nil {
+			writeCodexHTTPCompatibilityError(c, err)
+			return nil, err
+		}
+		if c != nil {
+			if raw := gjson.GetBytes(body, "stream_options"); raw.Exists() {
+				c.Set(codexHTTPPreservedStreamOptionsKey, raw.Raw)
+			}
+		}
 	}
 
 	declared := codexHTTPDeclaredMode{}
@@ -335,7 +351,7 @@ func validateCodexHTTPChatHistory(body []byte) error {
 	if !messages.IsArray() {
 		return newOpenAIResponsesLiteValidationError("messages", "chat messages must be an array for lossless Codex conversion")
 	}
-	allowed := "model messages instructions prompt_cache_options prompt_cache_key stream stream_options tools parallel_tool_calls tool_choice reasoning_effort service_tier response_format functions function_call metadata user"
+	allowed := "model messages instructions prompt_cache_options prompt_cache_key stream tools parallel_tool_calls tool_choice reasoning_effort service_tier response_format functions function_call metadata user"
 	if err := validateCodexHTTPFieldSet(gjson.ParseBytes(body), "request", allowed, true); err != nil {
 		return err
 	}

@@ -67,7 +67,7 @@ func resolveCodexHTTPMode(c *gin.Context, account *Account, model string, body [
 		}
 	}
 
-	// The pinned 0.171.0 standard capture establishes this model default.
+	// Pinned 0.177.3 captures establish Standard for gpt-5.5.
 	if model == "gpt-5.5" && len(capability) == 0 {
 		return codexHTTPMode{
 			source:    codexHTTPModeSourceModelDefault,
@@ -137,6 +137,9 @@ func (policy codexHTTPPolicy) normalizeBody(
 	if metadata, ok := request["client_metadata"].(map[string]any); ok {
 		delete(metadata, responsesLiteWSMetadataKey)
 	}
+	if err := restoreAndValidateCodexHTTPStreamOptions(c, request); err != nil {
+		return nil, mode, err
+	}
 	if err := validateCodexHTTPFunctionTools(request); err != nil {
 		return nil, mode, err
 	}
@@ -165,7 +168,7 @@ func (policy codexHTTPPolicy) normalizeBody(
 				switch model {
 				case "gpt-5.5":
 					effort = "medium"
-				case "gpt-6-astra":
+				case "gpt-6-astra", "gpt-6.3-astra":
 					effort = "low"
 				}
 			}
@@ -174,7 +177,7 @@ func (policy codexHTTPPolicy) normalizeBody(
 			}
 		}
 	}
-	if model == "gpt-5.5" || model == "gpt-6-astra" {
+	if model == "gpt-5.5" || model == "gpt-6-astra" || model == "gpt-6.3-astra" {
 		if request["text"] == nil {
 			request["text"] = map[string]any{}
 		}
@@ -306,6 +309,9 @@ func (policy codexHTTPPolicy) applyModeHeaders(c *gin.Context, account *Account,
 			delete(req.Header, name)
 		}
 	}
+	req.Header.Set("version", codexExecHTTPVersion)
+	req.Header.Set("x-codex-exclude-stream-fields", codexExecHTTPExcludeStreamFields)
+	req.Header.Set("x-codex-exclude", codexExecHTTPExclude)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Accept-Encoding", codexExecHTTPAcceptEncoding)
 	req.Header.Set("Content-Type", "application/json")
@@ -320,6 +326,9 @@ func (policy codexHTTPPolicy) applyModeHeaders(c *gin.Context, account *Account,
 	applyCodexSessionIdentityHeaders(req.Header, session)
 	for _, header := range []string{"session-id", "thread-id", "x-client-request-id"} {
 		req.Header.Set(header, session)
+	}
+	if installationID := gjson.GetBytes(body, "client_metadata.x-codex-installation-id").String(); installationID != "" {
+		req.Header.Set("x-codex-installation-id", installationID)
 	}
 	req.Header.Set("x-codex-window-id", gjson.GetBytes(body, "client_metadata.x-codex-window-id").String())
 	req.Header.Set("x-codex-turn-metadata", gjson.GetBytes(body, "client_metadata.x-codex-turn-metadata").String())
@@ -390,6 +399,22 @@ func ensureCodexHTTPSession(c *gin.Context, account *Account, request map[string
 	if turn == nil {
 		turn = map[string]any{}
 	}
+	installationID := firstNonEmptyString(metadata["x-codex-installation-id"], turn["installation_id"])
+	if installationID == "" && c != nil && c.Request != nil {
+		if incoming := strings.TrimSpace(c.GetHeader("x-codex-installation-id")); incoming != "" {
+			installationID = scopeCodexAccountIdentityValue(
+				codexAccountIdentitySource(c, account),
+				getAPIKeyIDFromContext(c),
+				codexIdentityKindInstallation,
+				incoming,
+			)
+		}
+	}
+	if installationID == "" {
+		installationID = resolveCodexHTTPInstallationID(codexAccountIdentitySource(c, account), session)
+	}
+	metadata["x-codex-installation-id"] = installationID
+	turn["installation_id"] = installationID
 	turn["session_id"], turn["thread_id"] = session, session
 	turn["window_id"] = metadata["x-codex-window-id"]
 	if isOpenAIResponsesCompactPath(c) {
@@ -470,4 +495,78 @@ func restoreCodexStandardTools(request map[string]any) error {
 	request["tools"] = merged
 	request["input"] = filtered
 	return nil
+}
+
+func validateCodexHTTPStreamOptions(raw any) error {
+	options, ok := raw.(map[string]any)
+	if !ok || options == nil {
+		return newOpenAIResponsesLiteValidationError(
+			"request.stream_options",
+			"stream_options must be an object for the fixed Codex HTTP contract",
+		)
+	}
+	for key, val := range options {
+		switch key {
+		case "reasoning_summary_delivery":
+			text, ok := val.(string)
+			if !ok || strings.TrimSpace(text) == "" {
+				return newOpenAIResponsesLiteValidationError(
+					"request.stream_options.reasoning_summary_delivery",
+					"stream_options.reasoning_summary_delivery must be a non-empty string",
+				)
+			}
+		default:
+			return newOpenAIResponsesLiteValidationError(
+				"request.stream_options",
+				"field cannot be represented by the fixed Codex HTTP contract",
+			)
+		}
+	}
+	return nil
+}
+
+func restoreAndValidateCodexHTTPStreamOptions(c *gin.Context, request map[string]any) error {
+	if streamOptions, exists := request["stream_options"]; exists {
+		return validateCodexHTTPStreamOptions(streamOptions)
+	}
+	if c == nil {
+		return nil
+	}
+	raw, exists := c.Get(codexHTTPPreservedStreamOptionsKey)
+	if !exists {
+		return nil
+	}
+	rawJSON, _ := raw.(string)
+	if strings.TrimSpace(rawJSON) == "" {
+		return nil
+	}
+	var restored map[string]any
+	if err := decodeOpenAIJSONUseNumber([]byte(rawJSON), &restored); err != nil {
+		return newOpenAIResponsesLiteValidationError(
+			"request.stream_options",
+			"stream_options must be an object for the fixed Codex HTTP contract",
+		)
+	}
+	if err := validateCodexHTTPStreamOptions(restored); err != nil {
+		return err
+	}
+	request["stream_options"] = restored
+	return nil
+}
+
+func resolveCodexHTTPInstallationID(account *Account, session string) string {
+	if account != nil {
+		if deviceID := strings.TrimSpace(account.GetOpenAIDeviceID()); deviceID != "" {
+			return deviceID
+		}
+		if seed, ok := codexFingerprintSeed(account.Extra); ok && seed != "" {
+			if id := resolveConvergedInstallationID(account, seed); id != "" {
+				return id
+			}
+		}
+		if ns := codexAccountIdentityNamespace(account); ns != "" {
+			return deriveStableUUIDv4("sub2api:codex-http-install:v1:" + ns)
+		}
+	}
+	return deriveStableUUIDv4("sub2api:codex-http-install:v1:session:" + session)
 }

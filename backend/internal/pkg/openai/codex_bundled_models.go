@@ -65,6 +65,16 @@ func BundledCodexMinimalClientVersion(model string) string {
 	if version, ok := bundledCodexMinimalClientVersions[canonical]; ok {
 		return version
 	}
+	for candidate := canonical; ; {
+		next, ok := stripTrailingCodexAliasToken(candidate)
+		if !ok {
+			break
+		}
+		if version, exists := bundledCodexMinimalClientVersions[next]; exists {
+			return version
+		}
+		candidate = next
+	}
 	if id := GPT62ModelID(canonical); id != "" {
 		return bundledCodexMinimalClientVersions[id]
 	}
@@ -76,4 +86,38 @@ func BundledCodexMinimalClientVersion(model string) string {
 	default:
 		return ""
 	}
+}
+
+func stripTrailingCodexAliasToken(model string) (string, bool) {
+	if base, ok := strings.CutSuffix(model, "-openai-compact"); ok && base != "" {
+		return base, true
+	}
+	if len(model) > 11 && model[len(model)-11] == '-' && isBundledCodexDateSuffix(model[len(model)-10:]) {
+		return model[:len(model)-11], true
+	}
+	idx := strings.LastIndexByte(model, '-')
+	if idx <= 0 || idx >= len(model)-1 {
+		return "", false
+	}
+	switch model[idx+1:] {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent":
+		return model[:idx], true
+	default:
+		return "", false
+	}
+}
+
+func isBundledCodexDateSuffix(suffix string) bool {
+	if len(suffix) != 10 || suffix[4] != '-' || suffix[7] != '-' {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
