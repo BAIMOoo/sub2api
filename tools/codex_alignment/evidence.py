@@ -184,10 +184,16 @@ def http_evidence(secret, method, path, pairs, body, wire_size, source):
         if install_header:
             checks['metadata_installation_matches'] = has_meta and meta.get('x-codex-installation-id') == install_header
             has_body_turn = has_meta and 'x-codex-turn-metadata' in meta
-            if has_header_turn or has_body_turn:
-                header_ok = (not has_header_turn) or (_turn_metadata_installation_id(turn_meta_header) == install_header)
-                body_ok = (not has_body_turn) or (_turn_metadata_installation_id(meta.get('x-codex-turn-metadata')) == install_header)
-                checks['turn_metadata_installation_matches'] = header_ok and body_ok
+            header_ok = None
+            body_ok = None
+            if has_header_turn:
+                header_ok = _turn_metadata_installation_id(turn_meta_header) == install_header
+                checks['header_turn_metadata_installation_matches'] = header_ok
+            if has_body_turn:
+                body_ok = _turn_metadata_installation_id(meta.get('x-codex-turn-metadata')) == install_header
+                checks['body_turn_metadata_installation_matches'] = body_ok
+            if header_ok is not None or body_ok is not None:
+                checks['turn_metadata_installation_matches'] = (header_ok is not False) and (body_ok is not False)
     for key in ('session-id', 'thread-id', 'x-codex-window-id', 'x-codex-installation-id'):
         if key in plain and plain[key]:
             formats[key] = identity_format(plain[key])
@@ -341,6 +347,9 @@ def compare_replay(native, gateway):
     gateway_formats = gateway.get('identity_formats') if isinstance(gateway.get('identity_formats'), dict) else {}
 
     identity = [k for k, v in gateway_checks.items() if v is not True]
+    for k, v in native_checks.items():
+        if v is not True:
+            identity.append('native:' + k)
     missing_evidence = []
 
     version_0177_plus = any(
@@ -379,14 +388,22 @@ def compare_replay(native, gateway):
     if has_install or version_0177_plus:
         required_gateway_checks.append('metadata_installation_matches')
     if (has_install and has_turn_meta) or version_0177_plus:
-        required_gateway_checks.append('turn_metadata_installation_matches')
+        required_gateway_checks.extend((
+            'turn_metadata_installation_matches',
+            'header_turn_metadata_installation_matches',
+            'body_turn_metadata_installation_matches',
+        ))
 
     required_native_checks = []
     if 'x-codex-installation-id' in native_headers or version_0177_plus:
         required_native_checks.append('metadata_installation_matches')
     if ('x-codex-installation-id' in native_headers and (
             'x-codex-turn-metadata' in native_headers or 'x-codex-turn-metadata' in native_meta)) or version_0177_plus:
-        required_native_checks.append('turn_metadata_installation_matches')
+        required_native_checks.extend((
+            'turn_metadata_installation_matches',
+            'header_turn_metadata_installation_matches',
+            'body_turn_metadata_installation_matches',
+        ))
 
     if not gateway_formats:
         missing_evidence.append('missing_identity_formats')
@@ -421,6 +438,14 @@ def compare_replay(native, gateway):
     for key in required_native_checks:
         if not isinstance(native_checks.get(key), bool):
             missing_evidence.append('missing_native_identity_check:' + key)
+    if version_0177_plus:
+        for header_name in ('x-codex-exclude-stream-fields', 'x-codex-exclude'):
+            gw_val = gateway_headers.get(header_name)
+            if not isinstance(gw_val, str) or not gw_val.strip():
+                missing_evidence.append('missing_required_header:' + header_name)
+            native_val = native_headers.get(header_name)
+            if not isinstance(native_val, str) or not native_val.strip():
+                missing_evidence.append('missing_native_required_header:' + header_name)
 
     headers = differences(native['headers'], gateway['headers'])
     comparable = []
@@ -464,7 +489,8 @@ def compare_replay(native, gateway):
     if missing_evidence:
         result['missing_evidence'] = missing_evidence
         if status == 'unverified':
-            result['reason'] = 'missing_identity_evidence'
+            has_identity_gap = any('identity' in item for item in missing_evidence)
+            result['reason'] = 'missing_identity_evidence' if has_identity_gap else 'missing_required_header_evidence'
     return result
 
 

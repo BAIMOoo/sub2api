@@ -126,12 +126,8 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		return nil
 	}
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
-	isCodexPlanGated400 := isOpenAIOAuthAccount(account) && isOpenAICodexPlanGatedModelError(resp.StatusCode, respBody)
-	if !shouldFailover && s != nil && s.accountRepo != nil && isCodexPlanGated400 {
-		shouldFailover = true
-	}
 	tempUnscheduled := false
-	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !isCodexPlanGated400 && !IsResponseCommitted(c) && s.rateLimitService != nil {
+	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
 		tempUnscheduled = s.rateLimitService.CheckErrorPolicy(egressCtx, account, resp.StatusCode, respBody, upstreamModel) == ErrorPolicyTempUnscheduled
 		shouldFailover = tempUnscheduled
 	}

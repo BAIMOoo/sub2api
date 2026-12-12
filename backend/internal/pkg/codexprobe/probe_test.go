@@ -103,6 +103,8 @@ func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 	}
 	if !bytes.Contains(raw, []byte(`"x-codex-installation-id":"uuid"`)) ||
 		!bytes.Contains(raw, []byte(`"metadata_installation_matches":true`)) ||
+		!bytes.Contains(raw, []byte(`"header_turn_metadata_installation_matches":true`)) ||
+		!bytes.Contains(raw, []byte(`"body_turn_metadata_installation_matches":true`)) ||
 		!bytes.Contains(raw, []byte(`"turn_metadata_installation_matches":true`)) {
 		t.Fatal("missing x-codex-installation-id format or three-way parity checks")
 	}
@@ -126,72 +128,104 @@ func TestProbeInstallationIDThreeWayParityAndFormat(t *testing.T) {
 	)
 
 	cases := []struct {
-		name           string
-		headerInstall  string
-		metaInstall    string
-		headerTurnJSON string
-		bodyTurnJSON   string
-		wantFormat     string
-		wantMetaMatch  bool
-		wantTurnMatch  bool
-		mustNotContain []string
+		name            string
+		headerInstall   string
+		metaInstall     string
+		headerTurnJSON  string
+		bodyTurnJSON    string
+		omitBodyTurn    bool
+		wantFormat      string
+		wantMetaMatch   bool
+		wantHeaderMatch bool
+		wantBodyPresent bool
+		wantBodyMatch   bool
+		wantTurnMatch   bool
+		mustNotContain  []string
 	}{
 		{
-			name:           "turn_metadata_mismatch_both",
-			headerInstall:  installA,
-			metaInstall:    installA,
-			headerTurnJSON: fmt.Sprintf(`{"installation_id":%q}`, installB),
-			bodyTurnJSON:   fmt.Sprintf(`{"installation_id":%q}`, installB),
-			wantFormat:     "uuid",
-			wantMetaMatch:  true,
-			wantTurnMatch:  false,
-			mustNotContain: []string{installA, installB},
+			name:            "turn_metadata_mismatch_both",
+			headerInstall:   installA,
+			metaInstall:     installA,
+			headerTurnJSON:  fmt.Sprintf(`{"installation_id":%q}`, installB),
+			bodyTurnJSON:    fmt.Sprintf(`{"installation_id":%q}`, installB),
+			wantFormat:      "uuid",
+			wantMetaMatch:   true,
+			wantHeaderMatch: false,
+			wantBodyPresent: true,
+			wantBodyMatch:   false,
+			wantTurnMatch:   false,
+			mustNotContain:  []string{installA, installB},
 		},
 		{
-			name:           "turn_metadata_mismatch_body_only",
-			headerInstall:  installA,
-			metaInstall:    installA,
-			headerTurnJSON: fmt.Sprintf(`{"installation_id":%q}`, installA),
-			bodyTurnJSON:   fmt.Sprintf(`{"installation_id":%q}`, installB),
-			wantFormat:     "uuid",
-			wantMetaMatch:  true,
-			wantTurnMatch:  false,
-			mustNotContain: []string{installA, installB},
+			name:            "turn_metadata_mismatch_body_only",
+			headerInstall:   installA,
+			metaInstall:     installA,
+			headerTurnJSON:  fmt.Sprintf(`{"installation_id":%q}`, installA),
+			bodyTurnJSON:    fmt.Sprintf(`{"installation_id":%q}`, installB),
+			wantFormat:      "uuid",
+			wantMetaMatch:   true,
+			wantHeaderMatch: true,
+			wantBodyPresent: true,
+			wantBodyMatch:   false,
+			wantTurnMatch:   false,
+			mustNotContain:  []string{installA, installB},
 		},
 		{
-			name:           "turn_metadata_mismatch_header_only",
-			headerInstall:  installA,
-			metaInstall:    installA,
-			headerTurnJSON: fmt.Sprintf(`{"installation_id":%q}`, installB),
-			bodyTurnJSON:   fmt.Sprintf(`{"installation_id":%q}`, installA),
-			wantFormat:     "uuid",
-			wantMetaMatch:  true,
-			wantTurnMatch:  false,
-			mustNotContain: []string{installA, installB},
+			name:            "turn_metadata_mismatch_header_only",
+			headerInstall:   installA,
+			metaInstall:     installA,
+			headerTurnJSON:  fmt.Sprintf(`{"installation_id":%q}`, installB),
+			bodyTurnJSON:    fmt.Sprintf(`{"installation_id":%q}`, installA),
+			wantFormat:      "uuid",
+			wantMetaMatch:   true,
+			wantHeaderMatch: false,
+			wantBodyPresent: true,
+			wantBodyMatch:   true,
+			wantTurnMatch:   false,
+			mustNotContain:  []string{installA, installB},
 		},
 		{
-			name:           "hex32_reported_distinct_from_uuid",
-			headerInstall:  hex32ID,
-			metaInstall:    hex32ID,
-			headerTurnJSON: fmt.Sprintf(`{"installation_id":%q}`, hex32ID),
-			bodyTurnJSON:   fmt.Sprintf(`{"installation_id":%q}`, hex32ID),
-			wantFormat:     "hex32",
-			wantMetaMatch:  true,
-			wantTurnMatch:  true,
-			mustNotContain: []string{hex32ID},
+			name:            "body_turn_metadata_omitted_keeps_body_check_absent",
+			headerInstall:   installA,
+			metaInstall:     installA,
+			headerTurnJSON:  fmt.Sprintf(`{"installation_id":%q}`, installA),
+			omitBodyTurn:    true,
+			wantFormat:      "uuid",
+			wantMetaMatch:   true,
+			wantHeaderMatch: true,
+			wantBodyPresent: false,
+			wantTurnMatch:   true,
+			mustNotContain:  []string{installA},
+		},
+		{
+			name:            "hex32_reported_distinct_from_uuid",
+			headerInstall:   hex32ID,
+			metaInstall:     hex32ID,
+			headerTurnJSON:  fmt.Sprintf(`{"installation_id":%q}`, hex32ID),
+			bodyTurnJSON:    fmt.Sprintf(`{"installation_id":%q}`, hex32ID),
+			wantFormat:      "hex32",
+			wantMetaMatch:   true,
+			wantHeaderMatch: true,
+			wantBodyPresent: true,
+			wantBodyMatch:   true,
+			wantTurnMatch:   true,
+			mustNotContain:  []string{hex32ID},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cfg := testProbe(t, 1)
+			clientMeta := map[string]any{
+				"session_id":              "01a26914-ee30-72f3-aa12-916b15010a11",
+				"x-codex-installation-id": tc.metaInstall,
+			}
+			if !tc.omitBodyTurn {
+				clientMeta["x-codex-turn-metadata"] = tc.bodyTurnJSON
+			}
 			payload, err := json.Marshal(map[string]any{
 				"prompt_cache_key": "01a26914-ee30-72f3-aa12-916b15010a11",
-				"client_metadata": map[string]any{
-					"session_id":              "01a26914-ee30-72f3-aa12-916b15010a11",
-					"x-codex-installation-id": tc.metaInstall,
-					"x-codex-turn-metadata":   tc.bodyTurnJSON,
-				},
+				"client_metadata":  clientMeta,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -228,6 +262,13 @@ func TestProbeInstallationIDThreeWayParityAndFormat(t *testing.T) {
 			}
 			if got := record.Data.IdentityChecks["metadata_installation_matches"]; got != tc.wantMetaMatch {
 				t.Fatalf("metadata_installation_matches = %v, want %v", got, tc.wantMetaMatch)
+			}
+			if got, ok := record.Data.IdentityChecks["header_turn_metadata_installation_matches"]; !ok || got != tc.wantHeaderMatch {
+				t.Fatalf("header_turn_metadata_installation_matches = (%v, %v), want (%v, true)", got, ok, tc.wantHeaderMatch)
+			}
+			gotBody, bodyPresent := record.Data.IdentityChecks["body_turn_metadata_installation_matches"]
+			if bodyPresent != tc.wantBodyPresent || (bodyPresent && gotBody != tc.wantBodyMatch) {
+				t.Fatalf("body_turn_metadata_installation_matches = (%v, %v), want (%v, %v)", gotBody, bodyPresent, tc.wantBodyMatch, tc.wantBodyPresent)
 			}
 			if got := record.Data.IdentityChecks["turn_metadata_installation_matches"]; got != tc.wantTurnMatch {
 				t.Fatalf("turn_metadata_installation_matches = %v, want %v", got, tc.wantTurnMatch)

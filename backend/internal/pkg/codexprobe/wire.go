@@ -168,18 +168,20 @@ func (c *httpCapture) capture() error {
 			if hasMeta {
 				bodyTurnVal, hasBodyTurn = meta["x-codex-turn-metadata"]
 			}
+			headerOK := true
+			if hasHeaderTurn {
+				id, ok := turnMetadataInstallationID(turnMetaHeader)
+				headerOK = ok && id == installHeader
+				checks["header_turn_metadata_installation_matches"] = headerOK
+			}
+			bodyOK := true
+			if hasBodyTurn {
+				rawTurn, isStr := bodyTurnVal.(string)
+				id, ok := turnMetadataInstallationID(rawTurn)
+				bodyOK = isStr && ok && id == installHeader
+				checks["body_turn_metadata_installation_matches"] = bodyOK
+			}
 			if hasHeaderTurn || hasBodyTurn {
-				headerOK := true
-				if hasHeaderTurn {
-					id, ok := turnMetadataInstallationID(turnMetaHeader)
-					headerOK = ok && id == installHeader
-				}
-				bodyOK := true
-				if hasBodyTurn {
-					rawTurn, isStr := bodyTurnVal.(string)
-					id, ok := turnMetadataInstallationID(rawTurn)
-					bodyOK = isStr && ok && id == installHeader
-				}
 				checks["turn_metadata_installation_matches"] = headerOK && bodyOK
 			}
 		}

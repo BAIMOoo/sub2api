@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -569,6 +570,199 @@ func TestOpenAIGateway_FixedHTTP400GenuinePlanGatedKeepsCooldownAndFailover(t *t
 			require.Equal(t, upstreamCodexPlanGatedModelReason, repo.modelRateLimitCalls[0].reason)
 			require.WithinDuration(t, time.Now().Add(upstreamCodexPlanGatedModelCooldown), repo.modelRateLimitCalls[0].resetAt, 5*time.Second)
 			require.Zero(t, repo.tempCalls)
+		})
+	}
+}
+
+func TestOpenAIGateway_FixedHTTP400GenuinePlanGatedFailoverWithErrorPassthroughRule(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const upstream400 = `{"detail":"The gpt-6.1-sol model is not supported when using Codex with a ChatGPT account."}`
+
+	repo := &modelNotFoundAccountRepoStub{}
+	rateLimit := &RateLimitService{accountRepo: repo}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusBadRequest,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(upstream400)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:              &config.Config{},
+		accountRepo:      repo,
+		httpUpstream:     upstream,
+		rateLimitService: rateLimit,
+	}
+	account := codexBodyEncodingTestAccount(161)
+
+	ruleSvc := &ErrorPassthroughService{}
+	ruleSvc.setLocalCache([]*model.ErrorPassthroughRule{
+		newNonFailoverPassthroughRule(http.StatusBadRequest, "not supported", http.StatusBadRequest, "custom passthrough 400"),
+	})
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	reqBody := `{"model":"gpt-6.1-sol","input":"hi","stream":false}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("User-Agent", "noncodex-harness/1")
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	BindErrorPassthroughService(c, ruleSvc)
+
+	_, err := svc.Forward(c.Request.Context(), c, account, []byte(reqBody))
+	require.Error(t, err)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr, "genuine plan-gated 400 must fail over before error passthrough rules")
+	require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
+	require.False(t, IsResponseCommitted(c), "response must remain uncommitted for failover")
+	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Equal(t, "gpt-6.1-sol", repo.modelRateLimitCalls[0].scope)
+	require.Equal(t, upstreamCodexPlanGatedModelReason, repo.modelRateLimitCalls[0].reason)
+	require.WithinDuration(t, time.Now().Add(upstreamCodexPlanGatedModelCooldown), repo.modelRateLimitCalls[0].resetAt, 5*time.Second)
+	require.Zero(t, repo.tempCalls)
+
+	// Lagging model with generic plan-gated 400 (no model slug echoed in body)
+	// must still bypass failover, cooldown, and temp-unschedulable rules.
+	t.Run("lagging_generic_body_still_surfaces_400_without_failover", func(t *testing.T) {
+		lagRepo := &modelNotFoundAccountRepoStub{}
+		lagRateLimit := &RateLimitService{accountRepo: lagRepo}
+		lagUpstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"detail":"The requested model is not supported when using Codex with a ChatGPT account."}`)),
+		}}
+		lagSvc := &OpenAIGatewayService{
+			cfg:              &config.Config{},
+			accountRepo:      lagRepo,
+			httpUpstream:     lagUpstream,
+			rateLimitService: lagRateLimit,
+		}
+		lagAccount := codexBodyEncodingTestAccount(162)
+		lagAccount.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{
+			Source:   "upstream",
+			SyncedAt: time.Now().UTC().Format(time.RFC3339),
+			Models: map[string]UpstreamModelMetadata{
+				"gpt-6.9-future": {
+					ID:                   "gpt-6.9-future",
+					MinimalClientVersion: "0.999.0",
+				},
+			},
+		})
+		lagRec := httptest.NewRecorder()
+		lagCtx, _ := gin.CreateTestContext(lagRec)
+		lagReqBody := `{"model":"gpt-6.9-future","input":"hi","stream":false}`
+		lagCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(lagReqBody))
+		lagCtx.Request.Header.Set("Content-Type", "application/json")
+		SetOpenAIClientTransport(lagCtx, OpenAIClientTransportHTTP)
+
+		_, lagErr := lagSvc.Forward(lagCtx.Request.Context(), lagCtx, lagAccount, []byte(lagReqBody))
+		require.Error(t, lagErr)
+		var lagFailoverErr *UpstreamFailoverError
+		require.NotErrorAs(t, lagErr, &lagFailoverErr)
+		require.Equal(t, http.StatusBadRequest, lagRec.Code)
+		require.Empty(t, lagRepo.modelRateLimitCalls)
+		require.Zero(t, lagRepo.tempCalls)
+	})
+}
+
+func TestOpenAIGateway_FixedHTTP400WSHTTPBridgePreservesGenuinePlanGatedFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name              string
+		model             string
+		minVersion        string
+		upstreamBody      string
+		wantFailover      bool
+		wantCooldownCount int
+		wantWrites        int
+	}{
+		{
+			name:              "first_turn_genuine_plan_gated_gpt_6_1_sol",
+			model:             "gpt-6.1-sol",
+			minVersion:        "0.153.0",
+			upstreamBody:      `{"detail":"The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."}`,
+			wantFailover:      true,
+			wantCooldownCount: 1,
+			wantWrites:        0,
+		},
+		{
+			name:              "first_turn_non_fixed_http_ignores_high_minimal_version",
+			model:             "gpt-6.9-future",
+			minVersion:        "0.999.0",
+			upstreamBody:      `{"detail":"The 'gpt-6.9-future' model is not supported when using Codex with a ChatGPT account."}`,
+			wantFailover:      true,
+			wantCooldownCount: 1,
+			wantWrites:        0,
+		},
+		{
+			name:              "first_turn_explicit_client_version_mismatch_skips_failover_and_cooldown",
+			model:             "gpt-6.2-sol",
+			minVersion:        "0.166.0",
+			upstreamBody:      `{"detail":"Your Codex client version 0.146.0 is too old for this model. Please upgrade Codex to 0.166.0 or newer."}`,
+			wantFailover:      false,
+			wantCooldownCount: 0,
+			wantWrites:        1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &modelNotFoundAccountRepoStub{}
+			rateLimit := &RateLimitService{accountRepo: repo}
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(tc.upstreamBody)),
+			}}
+			svc := &OpenAIGatewayService{
+				cfg:              &config.Config{},
+				accountRepo:      repo,
+				httpUpstream:     upstream,
+				rateLimitService: rateLimit,
+			}
+			account := openAICodexPlanGatedOAuthAccount()
+			account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{
+				Source:   "upstream",
+				SyncedAt: time.Now().UTC().Format(time.RFC3339),
+				Models: map[string]UpstreamModelMetadata{
+					tc.model: {
+						ID:                   tc.model,
+						MinimalClientVersion: tc.minVersion,
+					},
+				},
+			})
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			SetOpenAIClientTransport(c, OpenAIClientTransportWS)
+			payload := []byte(`{"type":"response.create","model":"` + tc.model + `","input":"hi"}`)
+			var writes [][]byte
+
+			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
+				context.Background(), c, account, "oauth-token", payload, len(payload),
+				tc.model, "", "", "", "", 1,
+				func(message []byte) error {
+					writes = append(writes, append([]byte(nil), message...))
+					return nil
+				},
+			)
+
+			require.Nil(t, result)
+			require.Error(t, err)
+			var failoverErr *UpstreamFailoverError
+			if tc.wantFailover {
+				require.ErrorAs(t, err, &failoverErr, "WS->HTTP first turn must preserve plan-gated failover")
+				require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
+			} else {
+				require.NotErrorAs(t, err, &failoverErr)
+			}
+			require.Len(t, writes, tc.wantWrites)
+			require.Len(t, repo.modelRateLimitCalls, tc.wantCooldownCount)
+			if tc.wantCooldownCount > 0 {
+				require.Equal(t, tc.model, repo.modelRateLimitCalls[0].scope)
+				require.Equal(t, upstreamCodexPlanGatedModelReason, repo.modelRateLimitCalls[0].reason)
+				require.WithinDuration(t, time.Now().Add(upstreamCodexPlanGatedModelCooldown), repo.modelRateLimitCalls[0].resetAt, 5*time.Second)
+			}
 		})
 	}
 }

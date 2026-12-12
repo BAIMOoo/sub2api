@@ -325,14 +325,9 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	if isOpenAIRequestBodyTooLargeError(statusCode, upstreamMsg, upstreamBody) {
 		return true
 	}
-	// Codex OAuth client-version mismatch and plan-gated 400s require request
-	// transport and model context so fixed direct HTTP version-lag protection
-	// can surface 400 without failover/cooldown while genuine plan-gated 400s
-	// still apply their 30-minute per-model cooldown and fail over via the
-	// downstream handlers.
-	if isOpenAIOAuthAccount(account) &&
-		(isOpenAICodexClientVersionMismatchError(statusCode, upstreamBody) ||
-			isOpenAICodexPlanGatedModelError(statusCode, upstreamBody)) {
+	// Explicit Codex client-version mismatch 400s are global to the outbound
+	// client version rather than account-specific, so never trigger failover.
+	if isOpenAIOAuthAccount(account) && isOpenAICodexClientVersionMismatchError(statusCode, upstreamBody) {
 		return false
 	}
 	// A missing model is account/provider availability, not a malformed client
@@ -345,13 +340,33 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	// retry signal. Managed gateway instances always have an account repository;
 	// their handler can exclude this account and actually select another one.
 	if s != nil && s.accountRepo != nil && account != nil && account.IsOpenAICompatible() && statusCode == http.StatusBadRequest &&
-		isOpenAICompatibleModelNotFound400(upstreamBody) {
+		(isOpenAICompatibleModelNotFound400(upstreamBody) ||
+			(isOpenAIOAuthAccount(account) && isOpenAICodexPlanGatedModelError(statusCode, upstreamBody))) {
 		return true
 	}
 	if s.shouldFailoverUpstreamError(statusCode) {
 		return true
 	}
 	return isOpenAITransientProcessingError(statusCode, upstreamMsg, upstreamBody)
+}
+
+func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponseForRequest(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	statusCode int,
+	upstreamMsg string,
+	upstreamBody []byte,
+	requestedModel string,
+) bool {
+	egressCtx := withCodexFixedHTTPEgressModel(withCodexFixedHTTPEgressContextForGin(c, account, ctx), requestedModel)
+	if matchCodexClientVersion400Protection(egressCtx, account, statusCode, upstreamBody, requestedModel) {
+		if c != nil && strings.TrimSpace(requestedModel) != "" {
+			c.Set(codexHTTPVersionGuardModelKey, strings.TrimSpace(requestedModel))
+		}
+		return false
+	}
+	return s.shouldFailoverOpenAIUpstreamResponse(account, statusCode, upstreamMsg, upstreamBody)
 }
 
 func isOpenAICompatibleModelNotFound400(respBody []byte) bool {
