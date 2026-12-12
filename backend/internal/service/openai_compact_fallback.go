@@ -56,29 +56,37 @@ func isExplicitOpenAICompactRequest(c *gin.Context, body []byte) bool {
 // for the client-visible model. The process-wide fallback is used only when
 // that account has no matching compact rule.
 func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Account, requestedModel string) string {
+	_, resolved := s.resolveOpenAICompactFallbackModels(account, requestedModel)
+	return resolved
+}
+
+// resolveOpenAICompactFallbackModels preserves the configured or mapped alias
+// for local effort extraction while returning the effective upstream model for
+// admission and same-model retry deduplication.
+func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModels(account *Account, requestedModel string) (string, string) {
 	requestedModel = strings.TrimSpace(requestedModel)
 	if account != nil {
 		if mapped, matched := account.ResolveCompactMappedModel(requestedModel); matched {
 			if mapped = strings.TrimSpace(mapped); mapped != "" {
 				if isRetiredOpenAISubscriptionModel(account, mapped) {
-					return ""
+					return "", ""
 				}
-				return mapped
+				return mapped, mapped
 			}
 		}
 	}
 	if s == nil || s.cfg == nil {
-		return ""
+		return "", ""
 	}
 	fallback := strings.TrimSpace(s.cfg.Gateway.OpenAICompactModel)
 	if fallback == "" {
-		return ""
+		return "", ""
 	}
 	resolved := strings.TrimSpace(resolveOpenAIAccountUpstreamModelForRequest(account, fallback, false))
 	if isRetiredOpenAISubscriptionModel(account, resolved) {
-		return ""
+		return "", ""
 	}
-	return resolved
+	return fallback, resolved
 }
 
 func isOpenAICompactModelFailure(statusCode int, upstreamMsg string, upstreamBody []byte) bool {
@@ -283,8 +291,7 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetryWithContext(
 		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
 		return currentBody, "", false, nil
 	}
-	rawFallbackModel := s.resolveOpenAICompactFallbackModel(account, requestedModel)
-	fallbackModel := rawFallbackModel
+	rawFallbackModel, fallbackModel := s.resolveOpenAICompactFallbackModels(account, requestedModel)
 	currentModel := strings.TrimSpace(gjson.GetBytes(currentBody, "model").String())
 	if openai.GPT63ModelID(fallbackModel) != "" {
 		fallbackModel = normalizeOpenAIModelForUpstream(account, fallbackModel)

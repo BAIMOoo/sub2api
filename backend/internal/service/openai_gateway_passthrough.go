@@ -138,9 +138,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 ) (*OpenAIForwardResult, error) {
 	requestedModel := reqModel
 	upstreamPassthroughModel := ""
+	compactFallbackAlias := ""
+	compactMappedModel := ""
 	httpPolicy := codexHTTPPolicyForRequest(c, account)
 	if isOpenAIResponsesCompactPath(c) {
-		compactMappedModel := s.resolveOpenAICompactFallbackModel(account, reqModel)
+		compactFallbackAlias, compactMappedModel = s.resolveOpenAICompactFallbackModels(account, reqModel)
 		if compactMappedModel != "" && compactMappedModel != reqModel {
 			nextBody, setErr := sjson.SetBytes(body, "model", compactMappedModel)
 			if setErr != nil {
@@ -161,7 +163,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				}
 				body, upstreamPassthroughModel, attemptImageIntentInvalidated = nextBody, resolvedModel, true
 			}
-			derivedEffort, suffixErr := resolveOpenAIHTTPGPT63LocalEffortSuffix(ctx, c, account, body, resolvedModel, currentModel, requestedModel)
+			derivedEffort, suffixErr := resolveOpenAIHTTPGPT63LocalEffortSuffix(ctx, c, account, body, resolvedModel, currentModel, requestedModel, compactFallbackAlias)
 			if suffixErr != nil {
 				return nil, suffixErr
 			}
