@@ -1819,6 +1819,52 @@ func TestGPT63PassthroughCompactGlobalFallbackPreservesEffort(t *testing.T) {
 	})
 }
 
+// R5-1 regression: a global Astra compact fallback mapped to a non-Astra
+// target must not carry the Astra local effort suffix onto the retry request.
+func TestGPT63CompactFallbackMappedNonAstraDoesNotInheritAstraEffort(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := &Account{
+		ID: 70, Name: "official-mapped-compact", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true,
+		Credentials: map[string]any{
+			"api_key":  "sk-test",
+			"base_url": "https://api.openai.com/v1",
+			"model_mapping": map[string]any{
+				"gpt-5.5":           "gpt-5.5",
+				"gpt-6.3-astra-max": "gpt-4.1",
+			},
+		},
+	}
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)),
+		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"resp_mapped","model":"gpt-4.1","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+		},
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra-max"}},
+		httpUpstream: upstream,
+	}
+	c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
+	MarkOpenAINativeCompactionV2(c)
+	body := []byte(`{"model":"gpt-5.5","stream":false,"input":[{"role":"user","content":"compact"},{"type":"compaction_trigger"}]}`)
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.bodies, 2)
+	require.Equal(t, "gpt-5.5", gjson.GetBytes(upstream.bodies[0], "model").String())
+	require.Equal(t, "gpt-4.1", gjson.GetBytes(upstream.bodies[1], "model").String())
+	require.False(t, gjson.GetBytes(upstream.bodies[1], "reasoning.effort").Exists(), "retry body: %s", upstream.bodies[1])
+}
+
 // R4 B7 regression: third-party passthrough admission and the wire request
 // must both preserve a non-vendor-prefixed GPT-6.3 local suffix.
 func TestGPT63ThirdPartyRelayPassthroughAdmissionMatchesWireModel(t *testing.T) {

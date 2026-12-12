@@ -86,7 +86,7 @@
 | 项目 | 截至 2026-12-12 状态 |
 | --- | --- |
 | 当前 `main` | 已包含固定直接 HTTP `codex_exec 0.171.0 / Linux x86_64` 出站（`v0.2.25`）、显式 `direct_egress` 对齐监控（`v0.2.26`）与探针多账号白名单 `account_ids` / `user_agent_contract`（`v0.2.27` 链路）。尚未合入 `0.177.3` 与 `gpt-6.3-astra` 变更。 |
-| 候选分支 `codex/p2a-0177-contract`（未合入 `main` / 未上线生产） | 仅在当前候选分支完成 `0.177.3` 固定直接 HTTP 出站基线代码、参考夹具与单包离线门禁（`version=0.177.3`、`x-codex-exclude-stream-fields`、`x-codex-exclude`、`x-codex-installation-id`、`stream_options` 无损透传及 Astra/dated alias 冷却守卫适配）；尚待与上游/GPT-6.3 Astra 目录工作（P2b）集成、远端 CI 及人工合入/发布审批。 |
+| 候选分支 `codex/gpt63-astra-0177-rc`（已合流 P1/P2a/P2b；未合入 `main` / 未上线生产） | 当前候选已完成 `0.177.3` 固定直接 HTTP 出站基线代码、参考夹具与单包离线门禁（`version=0.177.3`、`x-codex-exclude-stream-fields`、`x-codex-exclude`、`x-codex-installation-id`、`stream_options` 无损透传及 Astra/dated alias 冷却守卫适配），并已合入 GPT-6.3 Astra 目录工作；尚待远端 CI 及人工合入/发布审批。 |
 | 当前生产运行态 | 尚未升级到 `0.177.3`；生产仍维持已部署的 `0.171.0` 基线状态，具体运行版本号与数据库迁移 `schema_migrations=306` 以停机发版记录及宿主机快照为准。 |
 | fork 更新源、监控、Cookie、HTTP 回归、Desktop 覆盖与依赖加固 | 已在 `main`；后续合并继续保护。 |
 | 宿主机私有 `codex-alignment` Approved Alignment Baseline | 保持原有已批准线上基线配置；不得在 `0.177.3` 合入 `main` 并完成生产发布验收前提前改写生产或监控基线。 |

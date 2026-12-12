@@ -301,7 +301,7 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetryWithContext(
 		return currentBody, "", false, nil
 	}
 	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
-	if fallbackEffort := resolveGPT63LocalEffortSuffix(rawFallbackModel); fallbackEffort != "" && !hasExplicitOpenAIResponsesReasoningConfig(retryBody) {
+	if fallbackEffort := resolveGPT63LocalEffortSuffix(rawFallbackModel); openai.GPT63ModelID(fallbackModel) != "" && fallbackEffort != "" && !hasExplicitOpenAIResponsesReasoningConfig(retryBody) {
 		var err error
 		retryBody, err = sjson.SetBytes(retryBody, "reasoning.effort", fallbackEffort)
 		if err != nil {
