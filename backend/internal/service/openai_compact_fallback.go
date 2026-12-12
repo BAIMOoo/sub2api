@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -252,27 +253,60 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	upstreamBody []byte,
 	alreadyRetried bool,
 ) ([]byte, string, bool) {
-	if alreadyRetried || !isExplicitOpenAICompactRequest(c, currentBody) ||
-		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
-		return currentBody, "", false
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
 	}
-	fallbackModel := s.resolveOpenAICompactFallbackModel(account, requestedModel)
-	currentModel := strings.TrimSpace(gjson.GetBytes(currentBody, "model").String())
-	if fallbackModel == "" || strings.EqualFold(fallbackModel, currentModel) {
-		return currentBody, "", false
-	}
-	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
-	retryBody, err := normalizeGPT63ResponsesRequest(retryBody, fallbackModel)
-	if err != nil {
-		return currentBody, "", false
-	}
-	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(retryBody, "model").String()), currentModel) {
+	retryBody, fallbackModel, retry, policyErr := s.prepareOpenAICompactFallbackRetryWithContext(
+		ctx, c, account, requestedModel, currentBody, statusCode, upstreamMsg, upstreamBody, alreadyRetried,
+	)
+	if policyErr != nil || !retry {
 		return currentBody, "", false
 	}
 	return retryBody, fallbackModel, true
 }
 
+func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetryWithContext(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	requestedModel string,
+	currentBody []byte,
+	statusCode int,
+	upstreamMsg string,
+	upstreamBody []byte,
+	alreadyRetried bool,
+) ([]byte, string, bool, error) {
+	if alreadyRetried || !isExplicitOpenAICompactRequest(c, currentBody) ||
+		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
+		return currentBody, "", false, nil
+	}
+	fallbackModel := s.resolveOpenAICompactFallbackModel(account, requestedModel)
+	currentModel := strings.TrimSpace(gjson.GetBytes(currentBody, "model").String())
+	if fallbackModel == "" || strings.EqualFold(fallbackModel, currentModel) {
+		return currentBody, "", false, nil
+	}
+	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
+	retryBody, removedControls, err := normalizeGPT63ResponsesRequestWithRemoved(retryBody, fallbackModel)
+	if err != nil {
+		return currentBody, "", false, nil
+	}
+	if len(removedControls) > 0 && codexHTTPPolicyForRequest(c, account).usesFixedExecContract() {
+		logCodexHTTPGPT63IgnoredControls(ctx, account, fallbackModel, removedControls)
+	}
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, fallbackModel, retryBody); policyErr != nil {
+		return currentBody, "", false, policyErr
+	} else if changed {
+		retryBody = cappedBody
+	}
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(retryBody, "model").String()), currentModel) {
+		return currentBody, "", false, nil
+	}
+	return retryBody, fallbackModel, true, nil
+}
+
 func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(
+	ctx context.Context,
 	c *gin.Context,
 	account *Account,
 	requestedModel string,
@@ -280,16 +314,19 @@ func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(
 	err error,
 	alreadyRetried bool,
 	resp *http.Response,
-) ([]byte, string, bool) {
+) ([]byte, string, bool, error) {
 	signal, ok := asOpenAICompactFallbackSignal(err)
 	if !ok {
-		return body, "", false
+		return body, "", false, nil
 	}
-	retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-		c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, alreadyRetried,
+	retryBody, fallbackModel, retry, policyErr := s.prepareOpenAICompactFallbackRetryWithContext(
+		ctx, c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, alreadyRetried,
 	)
+	if policyErr != nil {
+		return body, "", false, policyErr
+	}
 	if !retry {
-		return body, "", false
+		return body, "", false, nil
 	}
 	s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, true)
 	if resp != nil && resp.Body != nil {
@@ -306,5 +343,5 @@ func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(
 		"[OpenAI passthrough] Retrying explicit compact request once with fallback model (account: %s, from: %s, to: %s, upstream_code: %s)",
 		accountName, fromModel, fallbackModel, extractUpstreamErrorCode(signal.payload),
 	)
-	return retryBody, fallbackModel, true
+	return retryBody, fallbackModel, true, nil
 }

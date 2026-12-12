@@ -145,6 +145,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return s.forwardChatCompletionsViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
 	case APIProtocolChatCompletions:
 		if convertResponsesShape {
+			if responsesBodyContainsInputAudio(body) {
+				err := fmt.Errorf("input_audio requires Responses API; this account only supports Chat Completions")
+				writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return nil, err
+			}
 			chatBody, err := s.convertResponsesShapedChatBody(body)
 			if err != nil {
 				return nil, err
@@ -213,6 +218,25 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		if err != nil {
 			return nil, fmt.Errorf("rewrite model in responses-shape body: %w", err)
 		}
+		if strings.TrimSpace(gjson.GetBytes(responsesBody, "reasoning.effort").String()) == "" &&
+			!gjson.GetBytes(responsesBody, "reasoning.experimental.persistent").IsObject() {
+			derivedEffort, suffixErr := resolveOpenAIGPT63LocalEffortSuffix(ctx, account, upstreamModel, billingModel, originalModel)
+			if suffixErr != nil {
+				if IsReasoningEffortPolicyDenied(suffixErr) {
+					MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+					writeChatCompletionsError(c, http.StatusForbidden, "permission_error", suffixErr.Error())
+				} else {
+					writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", suffixErr.Error())
+				}
+				return nil, suffixErr
+			}
+			if derivedEffort != "" {
+				responsesBody, err = sjson.SetBytes(responsesBody, "reasoning.effort", derivedEffort)
+				if err != nil {
+					return nil, fmt.Errorf("set derived reasoning effort in responses-shape body: %w", err)
+				}
+			}
+		}
 		// Strip Responses API parameters that no Codex upstream accepts.
 		// Because this branch forwards the raw body (the normal path rebuilds
 		// it from ChatCompletionsRequest and drops unknown fields naturally),
@@ -242,6 +266,21 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	} else {
 		// Normal path: convert Chat Completions → Responses.
 		// ChatCompletionsToResponses always sets Stream=true (upstream always streams).
+		if strings.TrimSpace(chatReq.ReasoningEffort) == "" {
+			derivedEffort, suffixErr := resolveOpenAIGPT63LocalEffortSuffix(ctx, account, upstreamModel, billingModel, originalModel)
+			if suffixErr != nil {
+				if IsReasoningEffortPolicyDenied(suffixErr) {
+					MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+					writeChatCompletionsError(c, http.StatusForbidden, "permission_error", suffixErr.Error())
+				} else {
+					writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", suffixErr.Error())
+				}
+				return nil, suffixErr
+			}
+			if derivedEffort != "" {
+				chatReq.ReasoningEffort = derivedEffort
+			}
+		}
 		chatReq.Model = upstreamModel
 		responsesReq, err = chatCompletionsToResponsesWithPolicy(s.cfg, &chatReq, httpPolicy)
 		if err != nil {
@@ -350,9 +389,13 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			responsesReq.Reasoning.Effort = gjson.GetBytes(responsesBody, "reasoning.effort").String()
 		}
 	}
-	responsesBody, _, err = normalizeGPT6ResponsesSampling(responsesBody, upstreamModel)
+	var removedSamplingControls []string
+	responsesBody, removedSamplingControls, err = normalizeGPT6ResponsesSamplingWithRemoved(responsesBody, upstreamModel)
 	if err != nil {
 		return nil, err
+	}
+	if len(removedSamplingControls) > 0 && httpPolicy.usesFixedExecContract() {
+		logCodexHTTPGPT63IgnoredControls(ctx, account, upstreamModel, removedSamplingControls)
 	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, responsesBody)
 	if policyErr != nil {

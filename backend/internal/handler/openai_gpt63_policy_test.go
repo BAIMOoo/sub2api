@@ -84,3 +84,96 @@ func TestOpenAIWSReasoningEffortPolicyForCompositePoolAccount(t *testing.T) {
 		require.Empty(t, overLimit)
 	}
 }
+
+func TestOpenAIResponsesHandlerReturnsClean400JSONForGPT63ValidationErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name            string
+		account         service.Account
+		body            string
+		wantMessagePart string
+	}{
+		{
+			name: "native responses rejects none effort with clean 400 JSON",
+			account: service.Account{
+				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+			},
+			body:            `{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"none"}}`,
+			wantMessagePart: "does not support reasoning effort",
+		},
+		{
+			name: "native responses rejects minimal effort with clean 400 JSON",
+			account: service.Account{
+				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+			},
+			body:            `{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"minimal"}}`,
+			wantMessagePart: "does not support reasoning effort",
+		},
+		{
+			name: "native responses rejects raw UI ultra effort with clean 400 JSON",
+			account: service.Account{
+				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+			},
+			body:            `{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"ultra"}}`,
+			wantMessagePart: "does not support reasoning effort",
+		},
+		{
+			name: "native responses rejects raw UI persistent effort with clean 400 JSON",
+			account: service.Account{
+				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+			},
+			body:            `{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"persistent"}}`,
+			wantMessagePart: "does not support reasoning effort",
+		},
+		{
+			name: "native responses rejects nested configuration_update effort with clean 400 JSON",
+			account: service.Account{
+				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+			},
+			body:            `{"model":"gpt-6.3-astra","input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"ultra"}}],"reasoning":{"effort":"low"}}`,
+			wantMessagePart: "does not support reasoning effort",
+		},
+		{
+			name: "chat-only fallback rejects input_audio with clean 400 JSON",
+			account: service.Account{
+				ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+				Extra:       map[string]any{"openai_responses_mode": "force_chat_completions"},
+			},
+			body:            `{"model":"gpt-6.3-astra","input":[{"role":"user","content":[{"type":"input_text","text":"transcribe"},{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}]}`,
+			wantMessagePart: "input_audio",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &openAIResponsesFailoverCancelUpstream{}
+			h := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{tc.account}, upstream)
+
+			rec, _ := serveOpenAIResponsesSizeRoutingRequest(h, 11, tc.body)
+
+			require.Empty(t, upstream.calls(), "validation error must not reach upstream")
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Result().Header.Get("Content-Type"), "application/json")
+			require.NotContains(t, rec.Body.String(), "event: response.failed", "must not append fallback SSE after 400 JSON")
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decoded), "full HTTP 400 body must be valid JSON: %s", rec.Body.String())
+			errObj, ok := decoded["error"].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, "invalid_request_error", errObj["type"])
+			require.Contains(t, errObj["message"], tc.wantMessagePart)
+		})
+	}
+}

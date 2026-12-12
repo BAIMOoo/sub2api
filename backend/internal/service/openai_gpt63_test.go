@@ -3,6 +3,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,9 +19,13 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestGPT63PublicPersistentReasoning(t *testing.T) {
@@ -865,6 +870,750 @@ func TestGPT63CodexCatalogPriorityAudioAndCapabilities(t *testing.T) {
 			require.Len(t, models, 1)
 			require.Equal(t, tc.want, models[0]["input_modalities"])
 			require.Equal(t, false, models[0]["use_responses_lite"])
+		})
+	}
+}
+
+// B1 regression: raw UI effort aliases ("ultra", "persistent"), active nested
+// configuration_update invalid efforts, and sub-minimum group ceiling ("minimal"
+// with downgrade) must be rejected without producing illegal outbound values.
+func TestGPT63RejectsRawUIAliasesNestedConfigUpdateAndSubMinimumCeiling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "gpt-6.3-astra"
+
+	// 1. Official API Key /v1/responses rejects raw "ultra", "persistent", and
+	// active configuration_update invalid efforts even with no group ceiling.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "top-level ultra", body: `{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"ultra"}}`},
+		{name: "top-level persistent", body: `{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"persistent"}}`},
+		{name: "nested config_update none", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"none"}}]}`},
+		{name: "nested config_update minimal", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"minimal"}}]}`},
+		{name: "nested config_update ultra", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"ultra"}}]}`},
+		{name: "nested config_update persistent", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"persistent"}}]}`},
+		{name: "nested config_update ultra followed by empty update", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"ultra"}},{"type":"configuration_update","reasoning":{}}]}`},
+		{name: "nested config_update ultra followed by bogus update", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"ultra"}},{"type":"configuration_update","reasoning":{"effort":"bogus"}}]}`},
+	} {
+		t.Run("responses/"+tc.name, func(t *testing.T) {
+			account := rawChatCompletionsTestAccount()
+			account.Credentials["base_url"] = "https://api.openai.com"
+			capture := &httpUpstreamRecorder{err: errors.New("must not reach upstream")}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: capture}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+
+			_, err := svc.Forward(context.Background(), c, account, []byte(tc.body))
+			require.ErrorContains(t, err, "does not support reasoning effort")
+			require.Empty(t, capture.requests)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.True(t, IsResponseCommitted(c))
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decoded))
+
+			// Same validator covers WebSocket frames once effective model is resolved.
+			_, wsErr := enforceOpenAIWSGPT63PersistentCeiling([]byte(tc.body), model, nil)
+			require.ErrorContains(t, wsErr, "does not support reasoning effort")
+		})
+	}
+
+	// Superseded historical configuration_update ("none" -> "low") remains valid.
+	superseded := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"type":"configuration_update","reasoning":{"effort":"low"}}]}`)
+	require.NoError(t, validateGPT61RawEffort(superseded, model))
+
+	// 2. Group ceiling "minimal" with over_limit="downgrade" must deny instead of
+	// rewriting GPT-6.3 Persistent or higher efforts to the Astra-disabled "minimal".
+	minimalDowngradeCtx := context.WithValue(context.Background(), ctxkey.Group, &Group{
+		ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true,
+		MaxReasoningEffort: "minimal", MaxReasoningEffortOverLimit: ReasoningEffortOverLimitDowngrade,
+	})
+	openAIAcct := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "mapped alias top-level disabled", body: `{"model":"public","reasoning":{"effort":"disabled"},"input":"hi"}`},
+		{name: "mapped alias config_update disabled", body: `{"model":"public","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`},
+		{name: "mapped alias experimental persistent", body: `{"model":"public","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"input":"hi"}`},
+	} {
+		t.Run("minimal_ceiling/"+tc.name, func(t *testing.T) {
+			_, changed, err := enforceOpenAIGPT63PersistentCeilingFromContext(minimalDowngradeCtx, openAIAcct, model, []byte(tc.body))
+			require.Error(t, err)
+			require.True(t, IsReasoningEffortPolicyDenied(err))
+			require.False(t, changed)
+
+			wsHooks := &OpenAIWSIngressHooks{MaxReasoningEffort: "minimal", MaxReasoningEffortOverLimit: ReasoningEffortOverLimitDowngrade}
+			_, wsErr := enforceOpenAIWSGPT63PersistentCeiling([]byte(tc.body), model, wsHooks)
+			require.Error(t, wsErr)
+			require.True(t, IsReasoningEffortPolicyDenied(wsErr))
+		})
+	}
+	_, changed, err := ApplyOpenAIReasoningEffortPolicy(
+		[]byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}`),
+		"minimal", nil, ReasoningEffortOverLimitDowngrade,
+	)
+	require.Error(t, err)
+	require.True(t, IsReasoningEffortPolicyDenied(err))
+	require.False(t, changed)
+}
+
+// B2 regression: Responses->Chat fallback must serialize downgraded Persistent
+// effort in the actual outbound Chat JSON, propagate active configuration_update
+// effort, and reject unrepresentable Persistent semantics when unbounded.
+func TestGPT63ResponsesChatFallbackPersistentDowngradeAndConfigUpdate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	downgradeCtx := context.WithValue(context.Background(), ctxkey.Group, &Group{
+		ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true,
+		MaxReasoningEffort: "high", MaxReasoningEffortOverLimit: ReasoningEffortOverLimitDowngrade,
+	})
+
+	for _, tc := range []struct {
+		name       string
+		ctx        context.Context
+		body       string
+		wantEffort string
+	}{
+		{
+			name:       "top-level disabled downgrades to high in outbound chat JSON",
+			ctx:        downgradeCtx,
+			body:       `{"model":"public","input":"hi","reasoning":{"effort":"disabled"}}`,
+			wantEffort: "high",
+		},
+		{
+			name:       "experimental persistent downgrades to high in outbound chat JSON",
+			ctx:        downgradeCtx,
+			body:       `{"model":"public","input":"hi","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`,
+			wantEffort: "high",
+		},
+		{
+			name:       "latest configuration_update disabled downgrades and overrides top-level low",
+			ctx:        downgradeCtx,
+			body:       `{"model":"public","reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`,
+			wantEffort: "high",
+		},
+		{
+			name:       "latest representable configuration_update overrides top-level low",
+			ctx:        context.Background(),
+			body:       `{"model":"public","reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"xhigh"}}]}`,
+			wantEffort: "xhigh",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := passthroughArgsFallbackAccount()
+			account.Credentials["model_mapping"] = map[string]any{"public": "gpt-6.3-astra"}
+			captured := &httpUpstreamRecorder{err: errors.New("capture outbound chat")}
+			svc := &OpenAIGatewayService{cfg: passthroughArgsTestConfig(), httpUpstream: captured}
+			c := adaptiveProtocolTestContext("/v1/responses", []byte(tc.body))
+			c.Request = c.Request.WithContext(tc.ctx)
+
+			_, err := svc.forwardResponsesViaRawChatCompletions(tc.ctx, c, account, []byte(tc.body), time.Now())
+			require.Error(t, err)
+			require.NotEmpty(t, captured.lastBody)
+			var outbound map[string]any
+			require.NoError(t, json.Unmarshal(captured.lastBody, &outbound))
+			require.Equal(t, "gpt-6.3-astra", outbound["model"])
+			require.Equal(t, tc.wantEffort, outbound["reasoning_effort"])
+		})
+	}
+
+	// Unbounded Persistent semantics cannot be losslessly represented in Chat Completions.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "unbounded top-level disabled", body: `{"model":"public","input":"hi","reasoning":{"effort":"disabled"}}`},
+		{name: "unbounded experimental persistent", body: `{"model":"public","input":"hi","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`},
+		{name: "unbounded config_update disabled", body: `{"model":"public","reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`},
+	} {
+		t.Run("reject_unrepresentable/"+tc.name, func(t *testing.T) {
+			account := passthroughArgsFallbackAccount()
+			account.Credentials["model_mapping"] = map[string]any{"public": "gpt-6.3-astra"}
+			captured := &httpUpstreamRecorder{err: errors.New("must not reach upstream")}
+			svc := &OpenAIGatewayService{cfg: passthroughArgsTestConfig(), httpUpstream: captured}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+
+			_, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, []byte(tc.body), time.Now())
+			require.ErrorContains(t, err, "persistent reasoning requires Responses API")
+			require.Empty(t, captured.requests)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.True(t, IsResponseCommitted(c))
+		})
+	}
+}
+
+// B3 regression: native Compact V2 fallback switching from gpt-5.5 to
+// gpt-6.3-astra on retry must re-enforce group Persistent ceilings (deny and
+// downgrade) on both normal Forward and passthrough, for HTTP and SSE failures.
+func TestGPT63CompactV2FallbackReappliesGroupCeiling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	compactV2Body := func(stream bool) []byte {
+		return []byte(fmt.Sprintf(
+			`{"model":"gpt-5.5","stream":%v,"reasoning":{"effort":"low"},"input":[{"role":"user","content":"compact me"},{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"type":"compaction_trigger"}]}`,
+			stream,
+		))
+	}
+	httpContextExceeded := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}`)),
+		}
+	}
+	sseContextExceeded := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"maximum context length exceeded\"}}}\n\n")),
+		}
+	}
+	okResponse := func(stream bool) *http.Response {
+		if stream {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n")),
+			}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"resp_ok","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":5}}`)),
+		}
+	}
+
+	for _, mode := range []string{"forward_http", "forward_sse", "passthrough_http", "passthrough_sse"} {
+		for _, overLimit := range []string{ReasoningEffortOverLimitDeny, ReasoningEffortOverLimitDowngrade} {
+			t.Run(mode+"/"+overLimit, func(t *testing.T) {
+				stream := strings.HasSuffix(mode, "_sse")
+				passthrough := strings.HasPrefix(mode, "passthrough_")
+				body := compactV2Body(stream)
+
+				firstResp := httpContextExceeded()
+				if stream {
+					firstResp = sseContextExceeded()
+				}
+				upstream := &httpUpstreamRecorder{responses: []*http.Response{firstResp, okResponse(stream)}}
+				cfg := &config.Config{
+					Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"},
+				}
+				svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+				account := &Account{
+					ID: 1, Name: "api-compact", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+					Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+					Status:      StatusActive, Schedulable: true,
+				}
+				if passthrough {
+					account.Extra = map[string]any{"openai_passthrough": true}
+				}
+				groupCtx := context.WithValue(context.Background(), ctxkey.Group, &Group{
+					ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true,
+					MaxReasoningEffort: "high", MaxReasoningEffortOverLimit: overLimit,
+				})
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body)).WithContext(groupCtx)
+				c.Request.Header.Set("Content-Type", "application/json")
+				MarkOpenAINativeCompactionV2(c)
+
+				result, err := svc.Forward(groupCtx, c, account, body)
+				if overLimit == ReasoningEffortOverLimitDeny {
+					require.Error(t, err)
+					require.True(t, IsReasoningEffortPolicyDenied(err))
+					require.Len(t, upstream.bodies, 1, "denied compact fallback must not dispatch second upstream attempt")
+					require.Equal(t, http.StatusForbidden, rec.Code)
+					require.True(t, IsResponseCommitted(c))
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Len(t, upstream.bodies, 2)
+				require.Equal(t, "gpt-5.5", gjson.GetBytes(upstream.bodies[0], "model").String())
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.bodies[1], "model").String())
+				require.Equal(t, "high", gjson.GetBytes(upstream.bodies[1], "input.1.reasoning.effort").String())
+			})
+		}
+	}
+}
+
+// B5 regression: SetupToken accounts without a synced Astra snapshot must
+// advertise use_responses_lite=true and tool_mode=code_mode_only just like
+// OAuth/PAT, while still honoring explicit synced capabilities.
+func TestGPT63SetupTokenCodexCatalogPublishesResponsesLite(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	setupDefault := Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeSetupToken}
+	setupChatGPTURL := Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeSetupToken, Credentials: map[string]any{"base_url": "https://chatgpt.com/backend-api/codex"}}
+	patAccount := Account{ID: 13, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{openAIAuthModeCredentialKey: OpenAIAuthModePersonalAccessToken}}
+	setupExplicitStandard := Account{ID: 14, Platform: PlatformOpenAI, Type: AccountTypeSetupToken}
+	setupExplicitStandard.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{
+		Models: map[string]UpstreamModelMetadata{
+			model: {
+				ID:              model,
+				InputModalities: []string{"text", "image", "audio"},
+				CodexToolCapabilities: map[string]json.RawMessage{
+					"use_responses_lite": json.RawMessage("false"),
+					"tool_mode":          json.RawMessage("null"),
+				},
+			},
+		},
+	})
+
+	for _, tc := range []struct {
+		name         string
+		account      Account
+		wantLite     bool
+		wantToolMode any
+	}{
+		{"SetupToken default URL publishes Lite", setupDefault, true, "code_mode_only"},
+		{"SetupToken chatgpt.com URL publishes Lite", setupChatGPTURL, true, "code_mode_only"},
+		{"PAT positive control publishes Lite", patAccount, true, "code_mode_only"},
+		{"SetupToken explicit synced capability overrides default", setupExplicitStandard, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &GatewayService{accountRepo: codexModelsVisibilityAccountRepo{byGroup: map[int64][]Account{1: {tc.account}}}}
+			body, err := svc.BuildCodexModelsManifestForGroup(context.Background(), &Group{ID: 1, Platform: PlatformOpenAI}, "", []string{model})
+			require.NoError(t, err)
+			models := decodeCodexManifestModels(t, body)
+			require.Len(t, models, 1)
+			require.Equal(t, tc.wantLite, models[0]["use_responses_lite"])
+			require.Equal(t, tc.wantToolMode, models[0]["tool_mode"])
+			require.Equal(t, []any{"text", "image", "audio"}, models[0]["input_modalities"])
+		})
+	}
+}
+
+// B6 regression: Responses->Chat fallback must explicitly reject input_audio
+// instead of silently dropping it, and raw Chat Completions must govern
+// unsupported audio/modalities output parameters on GPT-6.3 Astra.
+func TestGPT63ChatFallbackRejectsInputAudioAndRawChatGovernsAudioParams(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	audioBodies := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "message content input_audio alongside input_text",
+			body: `{"model":"gpt-6.3-astra","input":[{"role":"user","content":[{"type":"input_text","text":"Please transcribe this audio"},{"type":"input_audio","input_audio":{"data":"UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=","format":"wav"}}]}]}`,
+		},
+		{
+			name: "top-level input_audio item",
+			body: `{"model":"gpt-6.3-astra","input":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}`,
+		},
+		{
+			name: "tool output input_audio part",
+			body: `{"model":"gpt-6.3-astra","input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}]}`,
+		},
+	}
+
+	for _, tc := range audioBodies {
+		t.Run("responses_chat_fallback/"+tc.name, func(t *testing.T) {
+			account := passthroughArgsFallbackAccount()
+			captured := &httpUpstreamRecorder{err: errors.New("must not reach upstream")}
+			svc := &OpenAIGatewayService{cfg: passthroughArgsTestConfig(), httpUpstream: captured}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+
+			_, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, []byte(tc.body), time.Now())
+			require.ErrorContains(t, err, "input_audio")
+			require.Empty(t, captured.requests)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.True(t, IsResponseCommitted(c))
+		})
+	}
+
+	t.Run("raw_chat_strips_mixed_modalities_and_audio_config", func(t *testing.T) {
+		core, logs := observer.New(zap.InfoLevel)
+		ctx := logger.IntoContext(context.Background(), zap.New(core))
+		body := []byte(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"modalities":["text","audio"],"audio":{"voice":"alloy","format":"wav"}}`)
+		account := rawChatCompletionsTestAccount()
+		captured := &httpUpstreamRecorder{err: errors.New("capture raw chat")}
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: captured}
+		c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+		c.Request = c.Request.WithContext(ctx)
+
+		_, err := svc.forwardAsRawChatCompletions(ctx, c, account, body, "")
+		require.Error(t, err)
+		require.NotEmpty(t, captured.lastBody)
+		var outbound map[string]any
+		require.NoError(t, json.Unmarshal(captured.lastBody, &outbound))
+		require.NotContains(t, outbound, "audio")
+		require.NotContains(t, outbound, "modalities")
+		entries := logs.FilterMessage("openai raw chat unsupported audio parameters ignored").All()
+		require.Len(t, entries, 1)
+		require.Equal(t, []any{"modalities", "audio"}, entries[0].ContextMap()["ignored_parameters"])
+	})
+
+	t.Run("raw_chat_rejects_audio_only_modalities", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"modalities":["audio"],"audio":{"voice":"alloy","format":"wav"}}`)
+		account := rawChatCompletionsTestAccount()
+		captured := &httpUpstreamRecorder{err: errors.New("must not reach upstream")}
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: captured}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+
+		_, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
+		require.ErrorContains(t, err, "only supports text output")
+		require.Empty(t, captured.requests)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("raw_chat_preserves_text_only_modalities_and_unrelated_models", func(t *testing.T) {
+		for _, tc := range []struct {
+			model      string
+			body       string
+			wantAudio  bool
+			wantModals bool
+		}{
+			{model: "gpt-6.3-astra", body: `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"modalities":["text"]}`, wantAudio: false, wantModals: true},
+			{model: "gpt-4o", body: `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"modalities":["text","audio"],"audio":{"voice":"alloy","format":"wav"}}`, wantAudio: true, wantModals: true},
+		} {
+			account := rawChatCompletionsTestAccount()
+			captured := &httpUpstreamRecorder{err: errors.New("capture raw chat")}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: captured}
+			c := adaptiveProtocolTestContext("/v1/chat/completions", []byte(tc.body))
+			_, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, []byte(tc.body), "")
+			require.Error(t, err)
+			require.NotEmpty(t, captured.lastBody)
+			var outbound map[string]any
+			require.NoError(t, json.Unmarshal(captured.lastBody, &outbound))
+			_, hasAudio := outbound["audio"]
+			_, hasModals := outbound["modalities"]
+			require.Equal(t, tc.wantAudio, hasAudio, tc.model)
+			require.Equal(t, tc.wantModals, hasModals, tc.model)
+		}
+	})
+}
+
+// B7 regression: native entrypoints without extra model_mapping must resolve
+// local GPT-6.3 effort suffixes to the real upstream model while injecting the
+// matching effort, resolve "-openai-compact" to the base model, and preserve
+// dated snapshots verbatim.
+func TestGPT63NativeEntrypointsResolveLocalEffortAndCompactSuffixes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	okJSON := func(model string) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"id":"resp_1","model":%q,"status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":5}}`, model))),
+		}
+	}
+	okSSE := func(model string) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(fmt.Sprintf("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":%q,\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n", model))),
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		accountType  string
+		body         string
+		groupCeiling string
+		groupAction  string
+		wantDenied   bool
+		wantModel    string
+		wantEffort   string
+	}{
+		{
+			name:        "api key resolves -max to base model and injects reasoning.effort=max",
+			accountType: AccountTypeAPIKey,
+			body:        `{"model":"gpt-6.3-astra-max","input":"hi"}`,
+			wantModel:   "gpt-6.3-astra",
+			wantEffort:  "max",
+		},
+		{
+			name:        "oauth resolves -max to base model and injects reasoning.effort=max",
+			accountType: AccountTypeOAuth,
+			body:        `{"model":"gpt-6.3-astra-max","input":"hi"}`,
+			wantModel:   "gpt-6.3-astra",
+			wantEffort:  "max",
+		},
+		{
+			name:        "explicit reasoning.effort wins over model suffix",
+			accountType: AccountTypeAPIKey,
+			body:        `{"model":"gpt-6.3-astra-max","input":"hi","reasoning":{"effort":"low"}}`,
+			wantModel:   "gpt-6.3-astra",
+			wantEffort:  "low",
+		},
+		{
+			name:         "group ceiling downgrade caps suffix-derived effort",
+			accountType:  AccountTypeAPIKey,
+			body:         `{"model":"gpt-6.3-astra-max","input":"hi"}`,
+			groupCeiling: "high",
+			groupAction:  ReasoningEffortOverLimitDowngrade,
+			wantModel:    "gpt-6.3-astra",
+			wantEffort:   "high",
+		},
+		{
+			name:         "group ceiling deny rejects suffix-derived effort above ceiling",
+			accountType:  AccountTypeAPIKey,
+			body:         `{"model":"gpt-6.3-astra-max","input":"hi"}`,
+			groupCeiling: "high",
+			groupAction:  ReasoningEffortOverLimitDeny,
+			wantDenied:   true,
+		},
+		{
+			name:        "api key resolves -openai-compact to base model without injecting effort",
+			accountType: AccountTypeAPIKey,
+			body:        `{"model":"gpt-6.3-astra-openai-compact","input":"hi"}`,
+			wantModel:   "gpt-6.3-astra",
+			wantEffort:  "",
+		},
+		{
+			name:        "api key preserves dated snapshot verbatim without injecting effort",
+			accountType: AccountTypeAPIKey,
+			body:        `{"model":"gpt-6.3-astra-2026-12-11","input":"hi"}`,
+			wantModel:   "gpt-6.3-astra-2026-12-11",
+			wantEffort:  "",
+		},
+		{
+			name:        "oauth preserves dated snapshot verbatim without injecting effort",
+			accountType: AccountTypeOAuth,
+			body:        `{"model":"gpt-6.3-astra-2026-12-11","input":"hi"}`,
+			wantModel:   "gpt-6.3-astra-2026-12-11",
+			wantEffort:  "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var account *Account
+			var resp *http.Response
+			if tc.accountType == AccountTypeOAuth {
+				account = &Account{
+					ID: 2, Name: "oauth-suffix", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+					Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"},
+					Status:      StatusActive, Schedulable: true,
+				}
+				resp = okSSE(tc.wantModel)
+			} else {
+				account = &Account{
+					ID: 1, Name: "apikey-suffix", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+					Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+					Status:      StatusActive, Schedulable: true,
+				}
+				resp = okJSON(tc.wantModel)
+			}
+			upstream := &httpUpstreamRecorder{resp: resp}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			ctx := context.Background()
+			if tc.groupCeiling != "" {
+				ctx = context.WithValue(ctx, ctxkey.Group, &Group{
+					ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true,
+					MaxReasoningEffort: tc.groupCeiling, MaxReasoningEffortOverLimit: tc.groupAction,
+				})
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body)).WithContext(ctx)
+			c.Request.Header.Set("Content-Type", "application/json")
+
+			result, err := svc.Forward(ctx, c, account, []byte(tc.body))
+			if tc.wantDenied {
+				require.Error(t, err)
+				require.True(t, IsReasoningEffortPolicyDenied(err))
+				require.Empty(t, upstream.requests)
+				require.Equal(t, http.StatusForbidden, rec.Code)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.NotEmpty(t, upstream.lastBody)
+			require.Equal(t, tc.wantModel, gjson.GetBytes(upstream.lastBody, "model").String())
+			require.Equal(t, tc.wantEffort, gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+			if tc.wantEffort == "" {
+				require.Nil(t, result.ReasoningEffort)
+			} else {
+				require.NotNil(t, result.ReasoningEffort)
+				require.Equal(t, tc.wantEffort, *result.ReasoningEffort)
+			}
+		})
+	}
+
+	// Raw Chat Completions also resolves -max and injects reasoning_effort=max.
+	t.Run("raw_chat_resolves_max_suffix", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.3-astra-max","messages":[{"role":"user","content":"hi"}]}`)
+		account := rawChatCompletionsTestAccount()
+		captured := &httpUpstreamRecorder{err: errors.New("capture raw chat")}
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: captured}
+		c := adaptiveProtocolTestContext("/v1/chat/completions", body)
+		_, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
+		require.Error(t, err)
+		require.NotEmpty(t, captured.lastBody)
+		require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(captured.lastBody, "model").String())
+		require.Equal(t, "max", gjson.GetBytes(captured.lastBody, "reasoning_effort").String())
+	})
+}
+
+// B8 regression: Compact requests redirected or retried onto gpt-6.3-astra
+// (normal Forward and passthrough, legacy /responses/compact and Compact V2)
+// must bill using Astra's $8/$40 price card under default billing while
+// preserving explicit BillingModelSource overrides.
+func TestGPT63CompactFallbackAndMappingBillAtAstraPricing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		inputTokens  = 1000
+		outputTokens = 500
+		astraCost    = inputTokens*8e-6 + outputTokens*40e-6 // $8/1M in, $40/1M out
+		gpt55Cost    = inputTokens*5e-6 + outputTokens*30e-6 // $5/1M in, $30/1M out
+	)
+
+	recordCost := func(t *testing.T, res *OpenAIForwardResult, account *Account, billingSource, originalModel, channelMapped string) float64 {
+		t.Helper()
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		userRepo := &openAIRecordUsageUserRepoStub{}
+		svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, &openAIRecordUsageSubRepoStub{}, nil)
+		groupID := int64(21)
+		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result:  res,
+			APIKey:  &APIKey{ID: 101, GroupID: &groupID, Group: &Group{ID: groupID, Platform: PlatformOpenAI, RateMultiplier: 1}},
+			User:    &User{ID: 201},
+			Account: account,
+			ChannelUsageFields: ChannelUsageFields{
+				OriginalModel:      originalModel,
+				ChannelMappedModel: channelMapped,
+				BillingModelSource: billingSource,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		return usageRepo.lastLog.TotalCost
+	}
+
+	okAstraCompactResp := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"id":"resp_astra","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":%d,"output_tokens":%d}}`, inputTokens, outputTokens))),
+		}
+	}
+	ctxExceededResp := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)),
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		passthrough bool
+		legacyPath  bool
+	}{
+		{name: "forward_compact_v2_retry", passthrough: false, legacyPath: false},
+		{name: "forward_legacy_compact_mapping", passthrough: false, legacyPath: true},
+		{name: "passthrough_compact_v2_retry", passthrough: true, legacyPath: false},
+		{name: "passthrough_legacy_compact_mapping", passthrough: true, legacyPath: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var responses []*http.Response
+			var path string
+			var body []byte
+			if tc.legacyPath {
+				path = "/v1/responses/compact"
+				body = []byte(`{"model":"gpt-5.5","stream":false,"input":[{"role":"user","content":"compact"}]}`)
+				responses = []*http.Response{okAstraCompactResp()}
+			} else {
+				path = "/v1/responses"
+				body = []byte(`{"model":"gpt-5.5","stream":false,"input":[{"role":"user","content":"compact"},{"type":"compaction_trigger"}]}`)
+				responses = []*http.Response{ctxExceededResp(), okAstraCompactResp()}
+			}
+			upstream := &httpUpstreamRecorder{responses: responses}
+			cfg := &config.Config{
+				Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"},
+			}
+			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+			account := &Account{
+				ID: 31, Name: "compact-billing", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+				Status:      StatusActive, Schedulable: true,
+			}
+			if tc.legacyPath {
+				account.Credentials["compact_model_mapping"] = map[string]any{"gpt-5.5": "gpt-6.3-astra"}
+				cfg.Gateway.OpenAICompactModel = ""
+			}
+			if tc.passthrough {
+				account.Extra = map[string]any{"openai_passthrough": true}
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			if !tc.legacyPath {
+				MarkOpenAINativeCompactionV2(c)
+			}
+
+			result, err := svc.Forward(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, "gpt-5.5", result.Model)
+			require.Equal(t, "gpt-6.3-astra", result.UpstreamModel)
+			require.Equal(t, "gpt-6.3-astra", result.BillingModel)
+
+			// Default billing source charges Astra ($8/$40), not gpt-5.5 ($5/$30).
+			defaultCost := recordCost(t, result, account, "", "gpt-5.5", "")
+			require.InDelta(t, astraCost, defaultCost, 1e-12)
+
+			// Explicit user-configured BillingModelSourceRequested still wins.
+			requestedCost := recordCost(t, result, account, BillingModelSourceRequested, "gpt-5.5", "")
+			require.InDelta(t, gpt55Cost, requestedCost, 1e-12)
+
+			// Explicit BillingModelSourceChannelMapped still wins when channel mapped.
+			channelMappedCost := recordCost(t, result, account, BillingModelSourceChannelMapped, "public-alias", "gpt-5.5")
+			require.InDelta(t, gpt55Cost, channelMappedCost, 1e-12)
+		})
+	}
+}
+
+// B9 regression: fixed direct HTTP (OAuth/PAT/SetupToken) must emit a
+// structured log recording removed logprobs/top_logprobs/include fields when
+// normalizing GPT-6.3 Astra requests while preserving reasoning.encrypted_content.
+func TestGPT63FixedDirectHTTPLogsRemovedLogprobsControls(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tc := range []struct {
+		name        string
+		accountType string
+		authMode    string
+	}{
+		{name: "oauth", accountType: AccountTypeOAuth},
+		{name: "pat", accountType: AccountTypeOAuth, authMode: OpenAIAuthModePersonalAccessToken},
+		{name: "setup_token", accountType: AccountTypeSetupToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs, restore := captureStructuredLog(t)
+			defer restore()
+
+			body := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"hi"}],"top_logprobs":3,"logprobs":true,"include":["message.output_text.logprobs","reasoning.encrypted_content"]}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+
+			account := codexBodyEncodingTestAccount(2630)
+			account.Type = tc.accountType
+			if tc.authMode != "" {
+				account.Credentials[openAIAuthModeCredentialKey] = tc.authMode
+			}
+			upstream := captureCodexHTTPForward(t, c, account, body, &config.Config{})
+
+			require.False(t, gjson.GetBytes(upstream.lastBody, "top_logprobs").Exists())
+			require.False(t, gjson.GetBytes(upstream.lastBody, "logprobs").Exists())
+			var include []string
+			for _, item := range gjson.GetBytes(upstream.lastBody, "include").Array() {
+				include = append(include, item.String())
+			}
+			require.Equal(t, []string{"reasoning.encrypted_content"}, include)
+
+			for _, field := range []string{"top_logprobs", "logprobs", "include.message.output_text.logprobs"} {
+				require.True(t, logs.ContainsFieldValue("ignored_parameters", field), "expected structured log for removed field %s", field)
+			}
 		})
 	}
 }

@@ -33,13 +33,39 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 ) (*OpenAIForwardResult, error) {
 	var responsesReq apicompat.ResponsesRequest
 	if err := json.Unmarshal(body, &responsesReq); err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+		writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return nil, fmt.Errorf("parse responses request: %w", err)
 	}
 	originalModel := strings.TrimSpace(responsesReq.Model)
 	if originalModel == "" {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
+		writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return nil, fmt.Errorf("missing model in request")
+	}
+
+	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
+	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+		}
+		return nil, policyErr
+	} else if changed {
+		body = cappedBody
+		var updatedReq apicompat.ResponsesRequest
+		if err := json.Unmarshal(body, &updatedReq); err != nil {
+			writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+			return nil, fmt.Errorf("reparse responses request after reasoning ceiling: %w", err)
+		}
+		responsesReq = updatedReq
+	}
+	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
+		writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
+	if responsesBodyContainsInputAudio(body) {
+		err := fmt.Errorf("input_audio requires Responses API; this account only supports Chat Completions")
+		writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
 	}
 
 	clientStream := responsesReq.Stream
@@ -49,8 +75,13 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	// 为带 namespace 字段的 function_call 项。
 	effectiveTools, err := apicompat.EffectiveResponsesTools(&responsesReq)
 	if err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("resolve responses tools: %w", err)
+	}
+	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
+		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
+		writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
 	}
 	customTools := apicompat.CustomToolNames(effectiveTools)
 	functionTools := apicompat.FunctionToolNames(effectiveTools)
@@ -65,35 +96,33 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		ReasoningContentByID: s.reasoningContentByID,
 	})
 	if err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("convert responses to chat completions: %w", err)
 	}
 
-	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
-	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
-	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
-		if IsReasoningEffortPolicyDenied(policyErr) {
-			writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
-		}
-		return nil, policyErr
-	} else if changed {
-		body = cappedBody
-		if responsesReq.Reasoning != nil {
-			responsesReq.Reasoning.Effort = gjson.GetBytes(body, "reasoning.effort").String()
-		}
+	if cfgEffort := latestTrackedOpenAIConfigurationUpdateEffort(body, upstreamModel); cfgEffort != "" {
+		chatReq.ReasoningEffort = cfgEffort
 	}
-	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+	if openai.GPT63ModelID(upstreamModel) != "" &&
+		(responsesBodyHasGPT63PersistentConfig(body) || isGPT63PersistentEffort(upstreamModel, chatReq.ReasoningEffort)) {
+		err := fmt.Errorf("%s persistent reasoning requires Responses API; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
+		writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
-	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
-		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
-		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
+	if strings.TrimSpace(chatReq.ReasoningEffort) == "" {
+		derivedEffort, suffixErr := resolveOpenAIGPT63LocalEffortSuffix(ctx, account, upstreamModel, billingModel, originalModel)
+		if suffixErr != nil {
+			if IsReasoningEffortPolicyDenied(suffixErr) {
+				writeOpenAIReasoningEffortPolicyDeniedResponse(c, suffixErr)
+			} else {
+				writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", suffixErr.Error())
+			}
+			return nil, suffixErr
+		}
+		if derivedEffort != "" {
+			chatReq.ReasoningEffort = derivedEffort
+		}
 	}
-	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
-	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
-	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 	chatReq.Model = upstreamModel
 	if openai.GPT62ModelID(upstreamModel) != "" || openai.GPT63ModelID(upstreamModel) != "" {
 		chatReq.Temperature = nil
@@ -107,6 +136,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("marshal chat completions fallback request: %w", err)
 	}
+	reasoningEffort := extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel, billingModel, originalModel)
+	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
+	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 	chatBody, err = s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, chatBody)
 	if err != nil {
 		var blocked *OpenAIFastBlockedError
@@ -544,4 +576,74 @@ func ensureDeepSeekChatReasoningPlaceholders(account *Account, body []byte) []by
 		updated = next
 	}
 	return updated
+}
+
+func responsesBodyContainsInputAudio(body []byte) bool {
+	if len(body) == 0 || (!bytes.Contains(body, []byte("input_audio")) && !JSONMayEscapePlainASCII(body)) {
+		return false
+	}
+	input := parseRawJSONView(body).Get("input")
+	if !input.Exists() {
+		return false
+	}
+	return responsesInputResultContainsAudio(input)
+}
+
+func responsesInputResultContainsAudio(v gjson.Result) bool {
+	if v.IsArray() {
+		found := false
+		v.ForEach(func(_, item gjson.Result) bool {
+			if responsesInputResultContainsAudio(item) {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+	if !v.IsObject() {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(v.Get("type").Str), "input_audio") {
+		return true
+	}
+	if content := v.Get("content"); content.IsArray() || content.IsObject() {
+		if responsesInputResultContainsAudio(content) {
+			return true
+		}
+	}
+	if output := v.Get("output"); output.IsArray() || output.IsObject() {
+		if responsesInputResultContainsAudio(output) {
+			return true
+		}
+	}
+	return false
+}
+
+func responsesBodyHasGPT63PersistentConfig(body []byte) bool {
+	if gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject() {
+		return true
+	}
+	if !bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body) {
+		return false
+	}
+	input := parseRawJSONView(body).Get("input")
+	if !input.IsArray() {
+		return false
+	}
+	activePersistent := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		if item.Get("type").Str != responsesConfigurationUpdate {
+			return true
+		}
+		if item.Get("reasoning.experimental.persistent").IsObject() {
+			activePersistent = true
+			return true
+		}
+		if field := item.Get("reasoning.effort"); field.Exists() && field.Type == gjson.String && strings.TrimSpace(field.String()) != "" {
+			activePersistent = false
+		}
+		return true
+	})
+	return activePersistent
 }

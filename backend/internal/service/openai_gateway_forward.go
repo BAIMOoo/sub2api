@@ -16,7 +16,40 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
+
+func writeOpenAIResponsesCommittedError(c *gin.Context, statusCode int, errType, message string) {
+	if c == nil {
+		return
+	}
+	MarkResponseCommitted(c)
+	if StopOpenAICompactSSEKeepaliveCommitted(c) ||
+		(c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+		writeOpenAICompactSSEFailureMessage(c, statusCode, errType, message)
+		return
+	}
+	if c.Writer == nil {
+		return
+	}
+	writeOpenAIResponsesFallbackError(c, statusCode, errType, message)
+}
+
+func logCodexHTTPGPT63IgnoredControls(ctx context.Context, account *Account, model string, ignored []string) {
+	if len(ignored) == 0 {
+		return
+	}
+	accountID := int64(0)
+	if account != nil {
+		accountID = account.ID
+	}
+	logger.FromContext(ctx).Info("codex HTTP generation controls ignored",
+		zap.Int64("account_id", accountID),
+		zap.String("codex_version", codexExecHTTPVersion),
+		zap.String("model", strings.TrimSpace(model)),
+		zap.Strings("ignored_parameters", ignored),
+	)
+}
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
@@ -56,15 +89,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				model = fallback
 			}
 		}
-		normalized, err := normalizeGPT63ResponsesRequest(body, model)
+		normalized, removedControls, err := normalizeGPT63ResponsesRequestWithRemoved(body, model)
 		if err != nil {
-			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c != nil && c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
-				MarkResponseCommitted(c)
-				writeOpenAICompactSSEFailureMessage(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			} else {
-				writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			}
+			writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return nil, err
+		}
+		if len(removedControls) > 0 && httpPolicy.usesFixedExecContract() {
+			logCodexHTTPGPT63IgnoredControls(ctx, account, model, removedControls)
 		}
 		body = normalized
 	}
@@ -460,9 +491,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	isCompactRequest := compactPath
 	requestedModel := reqModel
 	billingModel, upstreamModel := resolveOpenAIForwardMappedModels(account, requestedModel, isCompactRequest)
+	compactModelApplied := false
 	if isCompactRequest {
 		if compactModel := s.resolveOpenAICompactFallbackModel(account, requestedModel); compactModel != "" {
 			upstreamModel = compactModel
+			compactModelApplied = true
+		} else if upstreamModel != "" && upstreamModel != billingModel {
+			compactModelApplied = true
 		}
 	}
 	if s.useUpstreamInstructionsCompat(httpPolicy) {
@@ -475,7 +510,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if billingModel != requestedModel {
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Model mapping applied: %s -> %s (account: %s, isCodexCLI: %v)", requestedModel, billingModel, account.Name, isCodexCLI)
 	}
-	reqModel = billingModel
 	if upstreamModel != requestedModel {
 		markPatchSet("model", upstreamModel)
 	}
@@ -484,6 +518,26 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Compact model mapping applied: %s -> %s (account: %s, isCodexCLI: %v)", requestedModel, upstreamModel, account.Name, isCodexCLI)
 		} else {
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Upstream model resolved: %s -> %s (account: %s, type: %s, isCodexCLI: %v)", billingModel, upstreamModel, account.Name, account.Type, isCodexCLI)
+		}
+	}
+	if compactModelApplied && upstreamModel != "" {
+		billingModel = upstreamModel
+	}
+	reqModel = billingModel
+	if openai.GPT63ModelID(upstreamModel) != "" &&
+		strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()) == "" &&
+		!gjson.GetBytes(body, "reasoning.experimental.persistent").IsObject() {
+		derivedEffort, suffixErr := resolveOpenAIGPT63LocalEffortSuffix(ctx, account, upstreamModel, billingModel, requestedModel)
+		if suffixErr != nil {
+			if IsReasoningEffortPolicyDenied(suffixErr) {
+				writeOpenAIReasoningEffortPolicyDeniedResponse(c, suffixErr)
+			} else {
+				writeOpenAIResponsesCommittedError(c, http.StatusBadRequest, "invalid_request_error", suffixErr.Error())
+			}
+			return nil, suffixErr
+		}
+		if derivedEffort != "" {
+			markPatchSet("reasoning.effort", derivedEffort)
 		}
 	}
 	if strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()) == "minimal" {
@@ -1282,15 +1336,27 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying non-WSv2 request after %s (account: %s)", reason, account.Name)
 				continue
 			}
-			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, respBody, compactModelFallbackRetried,
-			); retry {
+			if retryBody, fallbackModel, retry, policyErr := s.prepareOpenAICompactFallbackRetryWithContext(
+				ctx, c, account, requestedModel, body, resp.StatusCode, upstreamMsg, respBody, compactModelFallbackRetried,
+			); policyErr != nil {
+				if IsReasoningEffortPolicyDenied(policyErr) {
+					writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+				}
+				return nil, policyErr
+			} else if retry {
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, respBody, upstreamMsg, false)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
 				requestView = newOpenAIRequestView(body)
 				reqBody = nil
 				upstreamModel = fallbackModel
+				billingModel = fallbackModel
+				reasoningEffort = extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
+				reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
+				reasoningEffortValue = optionalStringValue(reasoningEffort)
+				if reqStream && account.Platform == PlatformOpenAI {
+					firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
+				}
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -1360,13 +1426,32 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if err != nil {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
-					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
-					); retry {
+					if retryBody, fallbackModel, retry, policyErr := s.prepareOpenAICompactFallbackRetryWithContext(
+						ctx, c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
+					); policyErr != nil {
+						if resp.Body != nil {
+							_ = resp.Body.Close()
+						}
+						if IsReasoningEffortPolicyDenied(policyErr) {
+							writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+						}
+						return nil, policyErr
+					} else if retry {
 						s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, false)
+						if resp.Body != nil {
+							_ = resp.Body.Close()
+						}
 						body = retryBody
 						requestView = newOpenAIRequestView(body)
+						reqBody = nil
 						upstreamModel = fallbackModel
+						billingModel = fallbackModel
+						reasoningEffort = extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
+						reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
+						reasoningEffortValue = optionalStringValue(reasoningEffort)
+						if reqStream && account.Platform == PlatformOpenAI {
+							firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
+						}
 						compactModelFallbackRetried = true
 						SetOpsUpstreamModel(c, fallbackModel)
 						continue
@@ -1412,13 +1497,29 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			if err != nil {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
-					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
-					); retry {
+					if retryBody, fallbackModel, retry, policyErr := s.prepareOpenAICompactFallbackRetryWithContext(
+						ctx, c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
+					); policyErr != nil {
+						if resp.Body != nil {
+							_ = resp.Body.Close()
+						}
+						if IsReasoningEffortPolicyDenied(policyErr) {
+							writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+						}
+						return nil, policyErr
+					} else if retry {
 						s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, false)
+						if resp.Body != nil {
+							_ = resp.Body.Close()
+						}
 						body = retryBody
 						requestView = newOpenAIRequestView(body)
+						reqBody = nil
 						upstreamModel = fallbackModel
+						billingModel = fallbackModel
+						reasoningEffort = extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
+						reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
+						reasoningEffortValue = optionalStringValue(reasoningEffort)
 						compactModelFallbackRetried = true
 						SetOpsUpstreamModel(c, fallbackModel)
 						continue

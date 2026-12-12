@@ -122,6 +122,25 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	} else if changed {
 		upstreamBody = cappedBody
 	}
+	if openai.GPT63ModelID(upstreamModel) != "" &&
+		strings.TrimSpace(gjson.GetBytes(upstreamBody, "reasoning_effort").String()) == "" &&
+		strings.TrimSpace(gjson.GetBytes(upstreamBody, "reasoning.effort").String()) == "" {
+		derivedEffort, suffixErr := resolveOpenAIGPT63LocalEffortSuffix(ctx, account, upstreamModel, billingModel, originalModel)
+		if suffixErr != nil {
+			if IsReasoningEffortPolicyDenied(suffixErr) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+				writeChatCompletionsError(c, http.StatusForbidden, "permission_error", suffixErr.Error())
+			} else {
+				writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", suffixErr.Error())
+			}
+			return nil, suffixErr
+		}
+		if derivedEffort != "" {
+			if patched, setErr := sjson.SetBytes(upstreamBody, "reasoning_effort", derivedEffort); setErr == nil {
+				upstreamBody = patched
+			}
+		}
+	}
 
 	// 4. Apply OpenAI fast policy on the CC body
 	if openai.GPT63ModelID(upstreamModel) != "" {
@@ -130,6 +149,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 			return nil, err
 		}
 		upstreamBody = normalized
+		audioNormalized, err := normalizeGPT63RawChatAudioParams(ctx, account, upstreamBody, upstreamModel)
+		if err != nil {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+		upstreamBody = audioNormalized
 	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, upstreamBody)
 	if policyErr != nil {
@@ -606,4 +631,65 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 // 与 buildOpenAIResponsesURL 是姐妹函数。
 func buildOpenAIChatCompletionsURL(base string) string {
 	return buildOpenAIEndpointURL(base, "/v1/chat/completions")
+}
+
+// normalizeGPT63RawChatAudioParams strips unsupported audio-output generation
+// parameters on GPT-6.3 Astra raw Chat Completions requests and rejects
+// modalities that exclude text output altogether.
+func normalizeGPT63RawChatAudioParams(ctx context.Context, account *Account, body []byte, model string) ([]byte, error) {
+	baseModel := openai.GPT63ModelID(model)
+	if baseModel == "" {
+		return body, nil
+	}
+	out := body
+	var removed []string
+
+	if modalities := gjson.GetBytes(out, "modalities"); modalities.Exists() && modalities.Type != gjson.Null {
+		if modalities.IsArray() {
+			hasText := false
+			hasUnsupported := false
+			for _, item := range modalities.Array() {
+				if strings.EqualFold(strings.TrimSpace(item.String()), "text") {
+					hasText = true
+				} else {
+					hasUnsupported = true
+				}
+			}
+			if hasUnsupported && !hasText {
+				return body, fmt.Errorf("%s only supports text output; unsupported modalities", baseModel)
+			}
+			if hasUnsupported {
+				var err error
+				out, err = sjson.DeleteBytes(out, "modalities")
+				if err != nil {
+					return body, fmt.Errorf("remove GPT-6.3 unsupported modalities: %w", err)
+				}
+				removed = append(removed, "modalities")
+			}
+		} else if !strings.EqualFold(strings.TrimSpace(modalities.String()), "text") {
+			return body, fmt.Errorf("%s only supports text output; unsupported modalities", baseModel)
+		}
+	}
+
+	if audio := gjson.GetBytes(out, "audio"); audio.Exists() {
+		var err error
+		out, err = sjson.DeleteBytes(out, "audio")
+		if err != nil {
+			return body, fmt.Errorf("remove GPT-6.3 unsupported audio parameter: %w", err)
+		}
+		removed = append(removed, "audio")
+	}
+
+	if len(removed) > 0 {
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
+		logger.FromContext(ctx).Info("openai raw chat unsupported audio parameters ignored",
+			zap.Int64("account_id", accountID),
+			zap.String("model", strings.TrimSpace(model)),
+			zap.Strings("ignored_parameters", removed),
+		)
+	}
+	return out, nil
 }

@@ -388,7 +388,19 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				requestModel = mappedModel
 			}
 		}
-		upstreamModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(requestModel))
+		mappedAccountModel := account.GetMappedModel(requestModel)
+		upstreamModel := normalizeOpenAIModelForUpstream(account, mappedAccountModel)
+		if suffixEffort, suffixErr := resolveOpenAIWSGPT63LocalEffortSuffix(hooks, upstreamModel, mappedAccountModel, requestModel, originalModel); suffixErr != nil {
+			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, suffixErr.Error(), suffixErr)
+		} else if suffixEffort != "" &&
+			strings.TrimSpace(gjson.GetBytes(normalized, "reasoning.effort").String()) == "" &&
+			!gjson.GetBytes(normalized, "reasoning.experimental.persistent").IsObject() {
+			next, setErr := applyPayloadMutation(normalized, "reasoning.effort", suffixEffort)
+			if setErr != nil {
+				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", setErr)
+			}
+			normalized = next
+		}
 		if modelMissing || upstreamModel != originalModel {
 			next, setErr := applyPayloadMutation(normalized, "model", upstreamModel)
 			if setErr != nil {

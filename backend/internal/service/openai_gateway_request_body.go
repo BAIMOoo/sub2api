@@ -1546,22 +1546,31 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte, httpPolicy code
 }
 
 func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
-	if openai.GPT63ModelID(model) == "" {
-		return body, nil
-	}
-	if err := validateGPT61RawEffort(body, model); err != nil {
-		return body, err
-	}
-	normalized, _, err := normalizeGPT6ResponsesSampling(body, model)
+	normalized, _, err := normalizeGPT63ResponsesRequestWithRemoved(body, model)
 	return normalized, err
 }
 
+func normalizeGPT63ResponsesRequestWithRemoved(body []byte, model string) ([]byte, []string, error) {
+	if openai.GPT63ModelID(model) == "" {
+		return body, nil, nil
+	}
+	if err := validateGPT61RawEffort(body, model); err != nil {
+		return body, nil, err
+	}
+	return normalizeGPT6ResponsesSamplingWithRemoved(body, model)
+}
+
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
+	out, removed, err := normalizeGPT6ResponsesSamplingWithRemoved(body, model)
+	return out, len(removed) > 0, err
+}
+
+func normalizeGPT6ResponsesSamplingWithRemoved(body []byte, model string) ([]byte, []string, error) {
 	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
-		return body, false, nil
+		return body, nil, nil
 	}
 	out := body
-	changed := false
+	var removed []string
 	for _, key := range []string{"temperature", "top_p", "top_logprobs", "logprobs"} {
 		if !gjson.GetBytes(out, key).Exists() {
 			continue
@@ -1569,12 +1578,13 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
 		var err error
 		out, err = sjson.DeleteBytes(out, key)
 		if err != nil {
-			return body, false, fmt.Errorf("remove GPT-6 sampling parameter %s: %w", key, err)
+			return body, nil, fmt.Errorf("remove GPT-6 sampling parameter %s: %w", key, err)
 		}
-		changed = true
+		removed = append(removed, key)
 	}
 	if include := gjson.GetBytes(out, "include"); include.IsArray() {
 		items := include.Array()
+		removedLogprobsInclude := false
 		for i := len(items) - 1; i >= 0; i-- {
 			if items[i].String() != "message.output_text.logprobs" {
 				continue
@@ -1582,12 +1592,15 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
 			var err error
 			out, err = sjson.DeleteBytes(out, fmt.Sprintf("include.%d", i))
 			if err != nil {
-				return body, false, fmt.Errorf("remove GPT-6 logprobs include: %w", err)
+				return body, nil, fmt.Errorf("remove GPT-6 logprobs include: %w", err)
 			}
-			changed = true
+			removedLogprobsInclude = true
+		}
+		if removedLogprobsInclude {
+			removed = append(removed, "include.message.output_text.logprobs")
 		}
 	}
-	return out, changed, nil
+	return out, removed, nil
 }
 
 func normalizeOpenAIResponsesReasoningMode(body []byte, model string) ([]byte, bool, error) {
@@ -2943,8 +2956,13 @@ func validateGPT61RawEffort(body []byte, model string) error {
 			return err
 		}
 	}
+	if cfgEffort := latestTrackedOpenAIConfigurationUpdateEffort(body, model); cfgEffort != "" {
+		if err := openai.ValidateGPT61ReasoningEffort(model, cfgEffort); err != nil {
+			return err
+		}
+	}
 	requestedModel := openai.CanonicalizeOpenAIModelAliasSpelling(gjson.GetBytes(body, "model").String())
-	for _, effort := range []string{"none", "minimal"} {
+	for _, effort := range []string{"none", "minimal", "ultra", "persistent"} {
 		if strings.HasSuffix(strings.ToLower(requestedModel), "-"+effort) {
 			return openai.ValidateGPT61ReasoningEffort(model, effort)
 		}

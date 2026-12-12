@@ -74,7 +74,7 @@ func TestGPT63AstraIdentityAndEffort(t *testing.T) {
 	for _, id := range []string{"gpt-6.3", "gpt-6.3-foo", "gpt-6.3-astra-preview", "gpt-6.3-astra-ultra", "gpt-6.3-astra-persistent", "gpt-6.3-astra-2026", "gpt-6.2-astra"} {
 		require.Empty(t, GPT63ModelID(id), id)
 	}
-	for _, effort := range []string{"", "low", "medium", "high", "xhigh", "max"} {
+	for _, effort := range []string{"", "low", "medium", "high", "xhigh", "max", "disabled"} {
 		require.NoError(t, ValidateGPT61ReasoningEffort("gpt-6.3-astra", effort))
 		require.NoError(t, ValidateGPT61ReasoningEffort("gpt-6.3-astra-2026-12-11", effort))
 	}
@@ -84,6 +84,12 @@ func TestGPT63AstraIdentityAndEffort(t *testing.T) {
 		require.NotContains(t, err.Error(), "ultra")
 		require.NotContains(t, err.Error(), "persistent")
 		require.ErrorContains(t, ValidateGPT61ReasoningEffort("gpt-6.3-astra-2026-12-11", effort), "use low, medium, high, xhigh or max")
+	}
+	for _, effort := range []string{"ultra", "persistent", "ULTRA", " Persistent "} {
+		err := ValidateGPT61ReasoningEffort("gpt-6.3-astra", effort)
+		require.ErrorContains(t, err, "does not support reasoning effort")
+		require.ErrorContains(t, err, "use low, medium, high, xhigh or max")
+		require.ErrorContains(t, ValidateGPT61ReasoningEffort("gpt-6.3-astra-2026-12-11", effort), "does not support reasoning effort")
 	}
 	require.Contains(t, CodexBaseInstructionsForModel("gpt-6.3-astra"), "based on GPT-6")
 	require.Equal(t, CodexBaseInstructionsForModel("gpt-6.3-astra"), CodexBaseInstructionsForModel("gpt-6.3-astra-2026-12-11"))

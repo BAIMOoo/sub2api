@@ -16,6 +16,28 @@ func isOpenAIGPT6EffortSuffix(suffix string) bool {
 	}
 }
 
+func splitGPT63LocalEffortSuffix(model string) (baseModel, effort string, ok bool) {
+	base := openai.GPT63ModelID(model)
+	if base == "" {
+		return "", "", false
+	}
+	canonical := openai.CanonicalizeOpenAIModelAliasSpelling(model)
+	suffix, cut := strings.CutPrefix(canonical, base+"-")
+	if !cut || !isOpenAIGPT6EffortSuffix(suffix) {
+		return "", "", false
+	}
+	return base, suffix, true
+}
+
+func resolveGPT63LocalEffortSuffix(models ...string) string {
+	for _, model := range models {
+		if _, effort, ok := splitGPT63LocalEffortSuffix(model); ok {
+			return effort
+		}
+	}
+	return ""
+}
+
 func NormalizeOpenAICompatRequestedModel(model string) string {
 	if base := openai.GPT63ModelID(model); base != "" {
 		canonical := openai.CanonicalizeOpenAIModelAliasSpelling(model)

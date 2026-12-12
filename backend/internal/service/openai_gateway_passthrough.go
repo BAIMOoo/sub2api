@@ -438,13 +438,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				continue
 			}
 			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(probeBody)))
-			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
-			); retry {
+			if retryBody, fallbackModel, retry, policyErr := s.prepareOpenAICompactFallbackRetryWithContext(
+				ctx, c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
+			); policyErr != nil {
+				if IsReasoningEffortPolicyDenied(policyErr) {
+					writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+				}
+				return nil, policyErr
+			} else if retry {
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
 				upstreamPassthroughModel = fallbackModel
+				reasoningEffort = extractOpenAIReasoningEffortFromBody(body, fallbackModel, reqModel)
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -482,11 +488,18 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if reqStream {
 			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
-					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
-				); retry {
+				if retryBody, fallbackModel, retry, policyErr := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+					ctx, c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
+				); policyErr != nil {
+					_ = resp.Body.Close()
+					if IsReasoningEffortPolicyDenied(policyErr) {
+						writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+					}
+					return nil, policyErr
+				} else if retry {
 					body = retryBody
 					upstreamPassthroughModel = fallbackModel
+					reasoningEffort = extractOpenAIReasoningEffortFromBody(body, fallbackModel, reqModel)
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -515,11 +528,18 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				result, handleErr = s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
 			}
 			if handleErr != nil {
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
-					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
-				); retry {
+				if retryBody, fallbackModel, retry, policyErr := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+					ctx, c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
+				); policyErr != nil {
+					_ = resp.Body.Close()
+					if IsReasoningEffortPolicyDenied(policyErr) {
+						writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+					}
+					return nil, policyErr
+				} else if retry {
 					body = retryBody
 					upstreamPassthroughModel = fallbackModel
+					reasoningEffort = extractOpenAIReasoningEffortFromBody(body, fallbackModel, reqModel)
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -564,6 +584,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		ResponseID:                    responseID,
 		Usage:                         *usage,
 		Model:                         reqModel,
+		BillingModel:                  upstreamPassthroughModel,
 		UpstreamModel:                 upstreamPassthroughModel,
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),

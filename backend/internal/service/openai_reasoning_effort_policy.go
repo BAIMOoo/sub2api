@@ -560,7 +560,7 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 		}
 		if isGPT63PersistentEffort(requestModel, effective) {
 			if hasMax {
-				if deny {
+				if deny || openai.ValidateGPT63ReasoningEffort(requestModel, canonicalMax) != nil {
 					return "", false, &ReasoningEffortOverLimitError{Requested: "disabled", Max: canonicalMax}
 				}
 				effective = canonicalMax
@@ -569,7 +569,7 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 			if currentRank, recognized := reasoningEffortRank(effective); recognized {
 				effective = NormalizeMaxReasoningEffort(effective)
 				if hasMax && currentRank > maxRank {
-					if deny {
+					if deny || openai.ValidateGPT63ReasoningEffort(requestModel, canonicalMax) != nil {
 						return "", false, &ReasoningEffortOverLimitError{Requested: effective, Max: canonicalMax}
 					}
 					effective = canonicalMax
@@ -610,7 +610,7 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 	// 公开 Responses API 用独立的持久推理配置，降档时不能同时保留该配置和固定档位。
 	const persistentPath = "reasoning.experimental.persistent"
 	if hasMax && openai.GPT63ModelID(requestModel) != "" && gjson.GetBytes(result, persistentPath).IsObject() {
-		if deny {
+		if deny || openai.ValidateGPT63ReasoningEffort(requestModel, canonicalMax) != nil {
 			return body, false, &ReasoningEffortOverLimitError{Requested: "persistent", Max: canonicalMax}
 		}
 		updated, err := sjson.DeleteBytes(result, persistentPath)
@@ -749,4 +749,121 @@ func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 // GPT-6.3 Persistent mode, which runs beyond fixed reasoning ceilings.
 func isGPT63PersistentEffort(model, effort string) bool {
 	return openai.GPT63ModelID(model) != "" && strings.EqualFold(strings.TrimSpace(effort), "disabled")
+}
+
+func isTrackedOpenAIConfigurationUpdateEffort(model, effort string) bool {
+	return normalizeReasoningEffortMappingSource(effort) != "" ||
+		isGPT63PersistentEffort(model, effort) ||
+		openai.ValidateGPT61ReasoningEffort(model, effort) != nil
+}
+
+// latestTrackedOpenAIConfigurationUpdateEffort returns the reasoning.effort of
+// the latest active configuration_update item in input[], ignoring empty or
+// unrecognized trailing entries so they cannot shadow an active disallowed value.
+func latestTrackedOpenAIConfigurationUpdateEffort(body []byte, model string) string {
+	if len(body) == 0 || (!bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body)) {
+		return ""
+	}
+	input := parseRawJSONView(body).Get("input")
+	if !input.IsArray() {
+		return ""
+	}
+	lastEffort := ""
+	input.ForEach(func(_, item gjson.Result) bool {
+		if item.Get("type").Str != responsesConfigurationUpdate {
+			return true
+		}
+		field := item.Get("reasoning.effort")
+		if !field.Exists() || field.Type != gjson.String {
+			return true
+		}
+		original := strings.TrimSpace(field.String())
+		if original == "" {
+			return true
+		}
+		if isTrackedOpenAIConfigurationUpdateEffort(model, original) {
+			lastEffort = original
+		}
+		return true
+	})
+	return lastEffort
+}
+
+func openAIReasoningEffortPolicyFromContext(ctx context.Context) (maxEffort string, mappings []ReasoningEffortMapping, overLimit string, ok bool) {
+	if ctx == nil {
+		return "", nil, "", false
+	}
+	if policy, exists := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy); exists {
+		return policy.maxEffort, policy.mappings, policy.overLimit, strings.TrimSpace(policy.maxEffort) != "" || len(policy.mappings) > 0
+	}
+	if group, _ := ctx.Value(ctxkey.Group).(*Group); IsGroupContextValid(group) &&
+		(group.Platform == PlatformOpenAI || group.Platform == PlatformComposite || group.Platform == PlatformAnthropic) {
+		return group.MaxReasoningEffort, group.ReasoningEffortMappings, group.MaxReasoningEffortOverLimit,
+			strings.TrimSpace(group.MaxReasoningEffort) != "" || len(group.ReasoningEffortMappings) > 0
+	}
+	return "", nil, "", false
+}
+
+func evaluateGPT63LocalEffortSuffixWithPolicy(upstreamModel, suffixEffort, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, hasPolicy bool) (string, error) {
+	if err := openai.ValidateGPT61ReasoningEffort(upstreamModel, suffixEffort); err != nil {
+		return "", err
+	}
+	if !hasPolicy {
+		return suffixEffort, nil
+	}
+	probe, err := sjson.SetBytes([]byte(`{}`), "model", upstreamModel)
+	if err != nil {
+		return suffixEffort, nil
+	}
+	probe, err = sjson.SetBytes(probe, "reasoning.effort", suffixEffort)
+	if err != nil {
+		return suffixEffort, nil
+	}
+	capped, _, policyErr := applyReasoningEffortPolicy(probe, upstreamModel, maxEffort, mappings, overLimit, false)
+	if policyErr != nil {
+		return "", policyErr
+	}
+	if eff := strings.TrimSpace(gjson.GetBytes(capped, "reasoning.effort").String()); eff != "" {
+		return eff, nil
+	}
+	return suffixEffort, nil
+}
+
+// resolveOpenAIGPT63LocalEffortSuffix extracts a local effort suffix from a
+// GPT-6.3 alias (e.g. "gpt-6.3-astra-max" -> "max") and applies any group
+// reasoning effort policy bound to ctx.
+func resolveOpenAIGPT63LocalEffortSuffix(ctx context.Context, account *Account, upstreamModel string, candidates ...string) (string, error) {
+	if openai.GPT63ModelID(upstreamModel) == "" {
+		return "", nil
+	}
+	suffixEffort := resolveGPT63LocalEffortSuffix(candidates...)
+	if suffixEffort == "" {
+		return "", nil
+	}
+	hasPolicy := false
+	maxEffort, overLimit := "", ""
+	var mappings []ReasoningEffortMapping
+	if account != nil && account.Platform == PlatformOpenAI {
+		maxEffort, mappings, overLimit, hasPolicy = openAIReasoningEffortPolicyFromContext(ctx)
+	}
+	return evaluateGPT63LocalEffortSuffixWithPolicy(upstreamModel, suffixEffort, maxEffort, mappings, overLimit, hasPolicy)
+}
+
+func resolveOpenAIWSGPT63LocalEffortSuffix(hooks *OpenAIWSIngressHooks, upstreamModel string, candidates ...string) (string, error) {
+	if openai.GPT63ModelID(upstreamModel) == "" {
+		return "", nil
+	}
+	suffixEffort := resolveGPT63LocalEffortSuffix(candidates...)
+	if suffixEffort == "" {
+		return "", nil
+	}
+	hasPolicy := hooks != nil && (strings.TrimSpace(hooks.MaxReasoningEffort) != "" || len(hooks.ReasoningEffortMappings) > 0)
+	maxEffort, overLimit := "", ""
+	var mappings []ReasoningEffortMapping
+	if hasPolicy {
+		maxEffort = hooks.MaxReasoningEffort
+		mappings = hooks.ReasoningEffortMappings
+		overLimit = hooks.MaxReasoningEffortOverLimit
+	}
+	return evaluateGPT63LocalEffortSuffixWithPolicy(upstreamModel, suffixEffort, maxEffort, mappings, overLimit, hasPolicy)
 }
