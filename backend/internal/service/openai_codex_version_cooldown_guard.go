@@ -287,14 +287,6 @@ func codexModelMinimalClientVersion(account *Account, requestedModel, modelKey s
 	return version, source
 }
 
-// shouldSkipCodexFixedHTTPVersionLagCooldown protects the account pool when a
-// fixed direct HTTP Codex egress request receives a plan-gated-phrase 400 while
-// account-synced or bundled metadata already declares a higher Model Minimal
-// Client Version than the gateway's Pinned Egress Version.
-func shouldSkipCodexFixedHTTPVersionLagCooldown(ctx context.Context, account *Account, requestedModel, modelKey string) bool {
-	return evaluateCodexFixedHTTPVersionLagCooldown(ctx, account, requestedModel, modelKey, true)
-}
-
 func evaluateCodexFixedHTTPVersionLagCooldown(ctx context.Context, account *Account, requestedModel, modelKey string, emitLog bool) bool {
 	if !codexFixedHTTPEgressFromContext(ctx) {
 		return false
