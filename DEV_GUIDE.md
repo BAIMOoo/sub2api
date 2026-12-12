@@ -2,6 +2,8 @@
 
 > 本文档记录项目环境配置、常见坑点和注意事项，供 Claude Code 和团队成员参考。
 
+> 模型升级相关代码导航见 [docs/model-upgrade/README.md](docs/model-upgrade/README.md)。
+
 ## 一、项目基本信息
 
 | 项目 | 说明 |

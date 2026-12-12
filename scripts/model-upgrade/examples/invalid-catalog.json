@@ -1,0 +1,6 @@
+{
+  "models": [
+    {"slug": "duplicate-model"},
+    {"slug": "duplicate-model"}
+  ]
+}

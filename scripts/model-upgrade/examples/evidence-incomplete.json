@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "expected_accounts": ["sample-a", "sample-b"],
+  "expectations": [
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenarios": ["responses_standard", "responses_lite", "responses_compact"]},
+    {"stage": "offline_fixture", "model": "gpt-6.2-sol", "scenarios": ["input_image", "reasoning_effort", "long_context"]},
+    {"stage": "provider_live", "model": "gpt-6.3-astra", "scenarios": ["responses_standard", "responses_lite", "responses_compact"]},
+    {"stage": "provider_live", "model": "gpt-6.2-sol", "scenarios": ["input_image", "reasoning_effort", "long_context"]}
+  ],
+  "observations": [
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenario": "responses_standard", "account": "sample-a", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenario": "responses_standard", "account": "sample-a", "result": "pass"}
+  ]
+}

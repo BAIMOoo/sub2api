@@ -1,0 +1,61 @@
+{
+  "catalog_version": "0.177.3",
+  "aliases": {
+    "gpt-6.2-sol-high": "gpt-6.2-sol",
+    "gpt-6.2-sol-2026-12-11-openai-compact": "gpt-6.2-sol",
+    "gpt-6.3-astra-persistent": "gpt-6.3-astra",
+    "openai/gpt_6.3_astra_persistent": "gpt-6.3-astra"
+  },
+  "models": [
+    {
+      "slug": "gpt-6.2-sol",
+      "display_name": "GPT-6.2 Sol",
+      "minimal_client_version": "0.166.0",
+      "visibility": "list",
+      "supported_in_api": true,
+      "use_responses_lite": true,
+      "context_window": 500000,
+      "max_context_window": 872000,
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        "low",
+        "high",
+        "max",
+        "persistent"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "supports_parallel_tool_calls": true,
+      "tool_mode": "code_mode_only",
+      "priority": 1
+    },
+    {
+      "slug": "gpt-6.3-astra",
+      "display_name": "GPT-6.3 Astra",
+      "minimal_client_version": "0.177.0",
+      "visibility": "list",
+      "supported_in_api": true,
+      "use_responses_lite": true,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        "low",
+        "high",
+        "max",
+        "persistent"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "supports_parallel_tool_calls": true,
+      "tool_mode": "code_mode_only",
+      "priority": 1
+    }
+  ]
+}

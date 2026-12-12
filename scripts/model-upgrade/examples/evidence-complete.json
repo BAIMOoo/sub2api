@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "expected_accounts": ["sample-a", "sample-b"],
+  "expectations": [
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenarios": ["responses_standard", "responses_lite", "responses_compact"]},
+    {"stage": "offline_fixture", "model": "gpt-6.2-sol", "scenarios": ["input_image", "reasoning_effort", "long_context"]},
+    {"stage": "provider_live", "model": "gpt-6.3-astra", "scenarios": ["responses_standard", "responses_lite", "responses_compact"]},
+    {"stage": "provider_live", "model": "gpt-6.2-sol", "scenarios": ["input_image", "reasoning_effort", "long_context"]}
+  ],
+  "observations": [
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenario": "responses_standard", "account": "sample-a", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenario": "responses_standard", "account": "sample-b", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenario": "responses_lite", "account": "sample-a", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenario": "responses_lite", "account": "sample-b", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenario": "responses_compact", "account": "sample-a", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.3-astra", "scenario": "responses_compact", "account": "sample-b", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.2-sol", "scenario": "input_image", "account": "sample-a", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.2-sol", "scenario": "input_image", "account": "sample-b", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.2-sol", "scenario": "reasoning_effort", "account": "sample-a", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.2-sol", "scenario": "reasoning_effort", "account": "sample-b", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.2-sol", "scenario": "long_context", "account": "sample-a", "result": "pass"},
+    {"stage": "offline_fixture", "model": "gpt-6.2-sol", "scenario": "long_context", "account": "sample-b", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.3-astra", "scenario": "responses_standard", "account": "sample-a", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.3-astra", "scenario": "responses_standard", "account": "sample-b", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.3-astra", "scenario": "responses_lite", "account": "sample-a", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.3-astra", "scenario": "responses_lite", "account": "sample-b", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.3-astra", "scenario": "responses_compact", "account": "sample-a", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.3-astra", "scenario": "responses_compact", "account": "sample-b", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.2-sol", "scenario": "input_image", "account": "sample-a", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.2-sol", "scenario": "input_image", "account": "sample-b", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.2-sol", "scenario": "reasoning_effort", "account": "sample-a", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.2-sol", "scenario": "reasoning_effort", "account": "sample-b", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.2-sol", "scenario": "long_context", "account": "sample-a", "result": "pass"},
+    {"stage": "provider_live", "model": "gpt-6.2-sol", "scenario": "long_context", "account": "sample-b", "result": "pass"}
+  ]
+}
