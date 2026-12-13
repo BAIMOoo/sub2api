@@ -231,8 +231,14 @@ class Capture:
         self.tls.set_alpn_protocols(['http/1.1'])
         self.max_requests, self.hello_only = max_requests, hello_only
         self.lock, self.requests, self.hellos, self.errors = threading.Lock(), [], [], []
-        self.count = 0
+        self.stage, self.started_stages = 'single', set()
+        self.stage_counts, self.stage_methods, self.stage_refusals = {}, {}, {}
+        self.first_budget_exhausted_stage, self.stage_resets = None, 0
+        self.count = self.total_count = 0
         self.budget = budget
+        self.active_handlers = 0
+        self.handlers_drained = threading.Condition(self.lock)
+        self.handler_drain_started = threading.Event()
         self.websocket_refusals = 0
         self.auth_tunnels = 0
         self.refusals = []
@@ -240,18 +246,72 @@ class Capture:
         self.decode_failures = []
         self.sockets = set()
 
-    def reserve(self):
+    def begin_stage(self, stage, reset=False):
+        if stage not in {'single', 'primer', 'resume'}:
+            raise ValueError('invalid_capture_stage')
+        with self.lock:
+            if reset:
+                if self.stage != 'primer' or stage != 'resume' or self.stage_resets:
+                    raise ValueError('invalid_stage_budget_reset')
+                self.count = 0
+                self.stage_resets += 1
+            self.stage = stage
+            self.started_stages.add(stage)
+
+    def reserve(self, method=None, stage=None):
+        method = method if method in {'GET', 'POST'} else 'OTHER'
+        stage = self.stage if stage is None else stage
         with self.lock:
             if self.count >= self.max_requests:
+                self.stage_refusals[stage] = self.stage_refusals.get(stage, 0) + 1
+                if self.first_budget_exhausted_stage is None:
+                    self.first_budget_exhausted_stage = stage
                 raise ValueError('native_request_budget_exhausted')
             if self.budget is not None:
                 self.budget.reserve()
             self.count += 1
-            return self.count
+            self.total_count += 1
+            self.started_stages.add(stage)
+            self.stage_counts[stage] = self.stage_counts.get(stage, 0) + 1
+            methods = self.stage_methods.setdefault(stage, {})
+            methods[method] = methods.get(method, 0) + 1
+            return self.total_count
+
+    def wait_for_handlers(self, timeout=UPSTREAM_TIMEOUT):
+        deadline = time.monotonic() + timeout
+        with self.lock:
+            if self.active_handlers:
+                self.handler_drain_started.set()
+            while self.active_handlers:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.handlers_drained.wait(remaining)
+            return True
+
+    def budget_exhausted(self):
+        with self.lock:
+            return self.first_budget_exhausted_stage is not None
+
+    def budget_diagnostics(self, stages):
+        with self.lock:
+            entries = [{'stage': stage, 'started': stage in self.started_stages,
+                        'limit': self.max_requests, 'used': self.stage_counts.get(stage, 0),
+                        'rejected': self.stage_refusals.get(stage, 0),
+                        'methods': dict(self.stage_methods.get(stage, {}))} for stage in stages]
+            return {'scope': 'per_stage' if len(stages) > 1 else 'single_stage',
+                    'limit_per_stage': self.max_requests, 'total_limit': self.max_requests * len(stages),
+                    'used': sum(entry['used'] for entry in entries),
+                    'rejected': sum(entry['rejected'] for entry in entries),
+                    'first_exhausted_stage': self.first_budget_exhausted_stage, 'stages': entries}
 
     def handle(self, conn):
+        counted_by_server = getattr(threading.current_thread(), '_capture_handler_owner', None) is self
         conn.settimeout(120)
         with self.lock:
+            if not counted_by_server:
+                self.active_handlers += 1
+            stage = self.stage
             self.sockets.add(conn)
         try:
             # Unbuffered prevents CONNECT parsing from swallowing TLS bytes.
@@ -351,13 +411,13 @@ class Capture:
                     except zstandard.ZstdError:
                         self.decode_failures.append({'valid_zstd_frame': False})
                     raise
-                number = self.reserve()
+                number = self.reserve(method, stage)
                 record = http_evidence(self.secret, method, clean_path, pairs, decoded, len(raw),
                                        'native_http_custom_ca_inspection')
                 atomic_json(self.output / ('native-%03d-http.json' % number), record)
                 # Raw synthetic payloads and response reasoning pairs stay in memory.
                 with self.lock:
-                    self.requests.append({'method': method, 'path': clean_path, 'pairs': pairs,
+                    self.requests.append({'method': method, 'path': clean_path, 'pairs': pairs, 'stage': stage,
                                           'body': decoded, 'evidence': record, 'status': None,
                                           'response_reasoning': set(), 'capture_finished': threading.Event()})
                     entry = self.requests[-1]
@@ -439,6 +499,9 @@ class Capture:
                     self.sockets.discard(client)
                 if 'entry' in locals():
                     entry['capture_finished'].set()
+                if not counted_by_server:
+                    self.active_handlers -= 1
+                    self.handlers_drained.notify_all()
             conn.close()
 
     @contextmanager
@@ -453,14 +516,35 @@ class Capture:
             daemon_threads = True
             allow_reuse_address = True
 
+            def process_request(self, request, client_address):
+                with owner.lock:
+                    owner.active_handlers += 1
+                try:
+                    super().process_request(request, client_address)
+                except BaseException:
+                    with owner.lock:
+                        owner.active_handlers -= 1
+                        owner.handlers_drained.notify_all()
+                    raise
+
+            def process_request_thread(self, request, client_address):
+                threading.current_thread()._capture_handler_owner = owner
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    del threading.current_thread()._capture_handler_owner
+                    with owner.lock:
+                        owner.active_handlers -= 1
+                        owner.handlers_drained.notify_all()
+
         server = Server(('127.0.0.1', 0), Handler)
+        self.handler_drain_started.clear()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             yield 'http://127.0.0.1:%d' % server.server_address[1]
         finally:
             server.shutdown()
-            server.server_close()
             with self.lock:
                 for conn in self.sockets:
                     try:
@@ -469,7 +553,11 @@ class Capture:
                         pass
                 pending = [r['capture_finished'] for r in self.requests
                            if r['method'] == 'POST' and not r['capture_finished'].is_set()]
+            server.server_close()
             thread.join(timeout=5)
+            if not self.wait_for_handlers():
+                with self.lock:
+                    self.errors.append('native_handler_drain_timeout')
             # The CLI can exit on the SSE terminal event before the handler
             # finishes parsing and saving that response.
             deadline = time.monotonic() + UPSTREAM_TIMEOUT

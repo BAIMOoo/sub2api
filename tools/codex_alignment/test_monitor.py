@@ -1,5 +1,6 @@
 import copy
 import datetime
+import hashlib
 import io
 import http.client
 import json
@@ -15,8 +16,9 @@ from unittest.mock import patch
 from tools.codex_alignment.capture import Budget, Capture, connect_upstream, parse_hello, read_head, resolve_egress, socks_connect
 from tools.codex_alignment.protocol import completion
 from tools.codex_alignment.runner import (apply_reasoning_coverage, compaction_observed, gateway,
-                                          native, native_answer_matches, reasoning_replay_observed,
-                                          repository_state)
+                                          native, native_answer_matches, native_budget_diagnostics,
+                                          native_failure_reason, reasoning_replay_observed,
+                                          replay_native, repository_state, Runner)
 from tools.codex_alignment.evidence import (atomic_json, compare_replay, decode_body, differences,
                                             http_evidence, retain, sanitize, ticket)
 from tools.codex_alignment.notifications import Outbox, read_env
@@ -491,6 +493,50 @@ class QueueTests(unittest.TestCase):
 
 
 class CaptureTests(unittest.TestCase):
+    def compact_capture(self, tmp, limit=16):
+        from contextlib import nullcontext
+        cap = Capture('socks5h://127.0.0.1:1', SECRET, Path(tmp) / 'evidence', Path(tmp) / 'ca',
+                      max_requests=limit)
+        cap.serve = lambda: nullcontext('http://127.0.0.1:18080')
+        return cap
+
+    def add_capture_request(self, cap, method, body=None, *, response=None, reasoning=()):
+        cap.reserve(method)
+        finished = threading.Event()
+        finished.set()
+        request = {'method': method, 'path': '/backend-api/codex/responses', 'body': body or {},
+                   'pairs': [('chatgpt-account-id', 'account')], 'evidence': {'stage': cap.stage},
+                   'status': 200, 'response': response or {'complete': True},
+                   'response_reasoning': set(reasoning), 'capture_finished': finished}
+        cap.requests.append(request)
+
+    def populate_compact_primer(self, cap):
+        reasoning = ('rs_after', 'opaque')
+        for _ in range(4):
+            self.add_capture_request(cap, 'GET')
+        self.add_capture_request(cap, 'POST', {'tools': [], 'input': []})
+        for _ in range(4):
+            self.add_capture_request(
+                cap, 'POST', {'tools': [], 'input': [{'type': 'compaction_trigger'}]},
+                response={'complete': True, 'compaction_output': True})
+            self.add_capture_request(
+                cap, 'POST', {'tools': [], 'input': [{'type': 'compaction'}]},
+                reasoning={reasoning})
+        return reasoning
+
+    def populate_compact_resume(self, cap, reasoning):
+        for _ in range(3):
+            self.add_capture_request(cap, 'GET')
+        self.add_capture_request(cap, 'POST', {'tools': [], 'input': [{'type': 'compaction'}]},
+                                 reasoning={reasoning})
+        self.add_capture_request(
+            cap, 'POST', {'tools': [], 'input': [
+                {'type': 'compaction'},
+                {'type': 'custom_tool_call_output', 'call_id': 'call_1', 'output': 'ok'},
+                {'type': 'reasoning', 'id': reasoning[0], 'encrypted_content': reasoning[1]},
+            ]})
+        self.add_capture_request(cap, 'POST', {'tools': [], 'input': []})
+
     def test_transport_close_is_recovered_only_after_model_terminal_event(self):
         class Connection:
             def __init__(self, raw=b''):
@@ -864,6 +910,315 @@ class CaptureTests(unittest.TestCase):
             self.assertIs(connect_upstream(None, 'chatgpt.com', 443, timeout=15), sentinel)
             direct.assert_called_once_with(('chatgpt.com', 443), timeout=15)
             socks.assert_not_called()
+
+    def test_compact_primer_and_resume_each_get_full_budget_then_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            auth = Path(home, 'auth.json')
+            auth.write_text('{}')
+            cap = self.compact_capture(tmp)
+            calls = []
+
+            def run_command(command, work, env, captured, deadline, expected):
+                calls.append(captured.stage)
+                captured.answer_verified = True
+                if captured.stage == 'primer':
+                    reasoning = self.populate_compact_primer(captured)
+                    self.primer_reasoning = reasoning
+                else:
+                    self.populate_compact_resume(captured, self.primer_reasoning)
+                return 0
+
+            with patch('tools.codex_alignment.runner._run_native_command', side_effect=run_command):
+                code = native(Path('/tmp/codex'), Path(home), 'gpt-6.3-astra', cap, 10, 'compact')
+
+            requests = [request for request in cap.requests if request['method'] == 'POST']
+            budget = native_budget_diagnostics(cap, 'compact')
+            self.assertEqual(code, 0)
+            self.assertEqual(calls, ['primer', 'resume'])
+            self.assertEqual(cap.total_count, 19)
+            self.assertIsNone(native_failure_reason(cap, 'compact', code, requests))
+            self.assertEqual(cap.errors, [])
+            self.assertTrue(compaction_observed(requests))
+            self.assertTrue(reasoning_replay_observed(requests, 'compact'))
+            self.assertEqual(budget['total_limit'], 32)
+            self.assertIsNone(budget['first_exhausted_stage'])
+            self.assertEqual([(s['stage'], s['used'], s['rejected']) for s in budget['stages']],
+                             [('primer', 13, 0), ('resume', 6, 0)])
+            self.assertEqual(budget['stages'][0]['methods'], {'GET': 4, 'POST': 9})
+            self.assertEqual(budget['stages'][1]['methods'], {'GET': 3, 'POST': 3})
+
+            cfg = {'oauth_account_sha256': hashlib.sha256(b'account').hexdigest(),
+                   'secret': SECRET, 'gateway_key': 'synthetic', 'gateway_url': 'http://127.0.0.1:1'}
+            with patch('tools.codex_alignment.runner.gateway', return_value={'complete': True,
+                                                                              'http_status': 200}) as replay, \
+                    patch('tools.codex_alignment.runner.gateway_records',
+                          return_value=[{'kind': 'tls', 'data': {'feature': 'matched'}}]), \
+                    patch('tools.codex_alignment.runner.compare_replay', return_value={'status': 'pass'}), \
+                    patch('tools.codex_alignment.runner.differences', return_value=[]):
+                replays, status = replay_native(cfg, 'run', time.time() + 60, Path(tmp), 'compact', requests,
+                                                {'feature': 'native'}, 'standard')
+            self.assertEqual(len(replays), len(requests))
+            self.assertEqual(replay.call_count, len(requests))
+            self.assertEqual(status, 'pass')
+
+    def test_primer_budget_exhaustion_blocks_resume_and_names_stage(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            Path(home, 'auth.json').write_text('{}')
+            cap = self.compact_capture(tmp)
+            calls = []
+
+            def run_command(command, work, env, captured, deadline, expected):
+                calls.append(captured.stage)
+                for _ in range(16):
+                    self.add_capture_request(captured, 'GET')
+                with self.assertRaises(ValueError):
+                    captured.reserve('GET')
+                captured.errors.append('native_request_budget_exhausted')
+                captured.answer_verified = False
+                return 1
+
+            with patch('tools.codex_alignment.runner._run_native_command', side_effect=run_command):
+                code = native(Path('/tmp/codex'), Path(home), 'gpt-6.3-astra', cap, 10, 'compact')
+
+            requests = [request for request in cap.requests if request['method'] == 'POST']
+            budget = native_budget_diagnostics(cap, 'compact')
+            self.assertEqual(code, 1)
+            self.assertEqual(calls, ['primer'])
+            self.assertEqual(native_failure_reason(cap, 'compact', code, requests),
+                             'native_request_budget_exhausted:primer')
+            self.assertEqual(budget['first_exhausted_stage'], 'primer')
+            self.assertEqual([(s['started'], s['used'], s['rejected']) for s in budget['stages']],
+                             [(True, 16, 1), (False, 0, 0)])
+
+    def test_primer_decode_barrier_cannot_consume_resume_budget_or_start_resume(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            Path(home, 'auth.json').write_text('{}')
+            cap = Capture('socks5h://127.0.0.1:1', SECRET, Path(tmp) / 'evidence', Path(tmp) / 'ca',
+                          max_requests=1)
+            calls, client_errors = [], []
+            decode_entered, release_decode, resume_started = (threading.Event() for _ in range(3))
+
+            def blocked_decode(headers, raw):
+                decode_entered.set()
+                if not release_decode.wait(5):
+                    raise TimeoutError('decode_barrier_timeout')
+                return decode_body(headers, raw)
+
+            def blocked_client(proxy):
+                try:
+                    from urllib.parse import urlsplit
+                    target = urlsplit(proxy)
+                    with socket.create_connection((target.hostname, target.port), timeout=5) as raw:
+                        raw.sendall(b'CONNECT chatgpt.com:443 HTTP/1.1\r\n\r\n')
+                        head = bytearray()
+                        while b'\r\n\r\n' not in head:
+                            piece = raw.recv(4096)
+                            if not piece:
+                                raise OSError('capture_proxy_closed')
+                            head.extend(piece)
+                        ctx = ssl.create_default_context(cafile=str(cap.cert))
+                        with ctx.wrap_socket(raw, server_hostname='chatgpt.com') as tls:
+                            body = json.dumps({'tools': [], 'input': [{'type': 'compaction'}]}).encode()
+                            tls.sendall(
+                                b'POST /backend-api/codex/responses HTTP/1.1\r\n'
+                                b'Host: chatgpt.com\r\nContent-Type: application/json\r\n'
+                                b'Content-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body
+                            )
+                            tls.settimeout(5)
+                            try:
+                                tls.recv(1)
+                            except (OSError, ssl.SSLError):
+                                pass
+                except Exception as exc:
+                    client_errors.append(exc)
+
+            client_thread, unblock_thread = None, None
+
+            def run_command(command, work, env, captured, deadline, expected):
+                nonlocal client_thread, unblock_thread
+                calls.append(captured.stage)
+                if captured.stage == 'resume':
+                    resume_started.set()
+                    release_decode.set()
+                    return 0
+                self.add_capture_request(
+                    captured, 'POST', {'tools': [], 'input': [{'type': 'compaction_trigger'}]},
+                    response={'complete': True, 'compaction_output': True})
+                finished = threading.Event()
+                finished.set()
+                with captured.lock:
+                    captured.requests.append({
+                        'method': 'POST', 'path': '/backend-api/codex/responses', 'stage': 'primer',
+                        'body': {'tools': [], 'input': [{'type': 'compaction'}]}, 'pairs': [],
+                        'evidence': {'stage': 'primer'}, 'status': 200,
+                        'response': {'complete': True}, 'response_reasoning': set(),
+                        'capture_finished': finished})
+                client_thread = threading.Thread(target=blocked_client, args=(env['HTTPS_PROXY'],))
+                client_thread.start()
+                self.assertTrue(decode_entered.wait(5))
+                captured.answer_verified = True
+
+                def unblock():
+                    if not captured.handler_drain_started.wait(5):
+                        resume_started.wait(5)
+                    release_decode.set()
+
+                unblock_thread = threading.Thread(target=unblock)
+                unblock_thread.start()
+                return 0
+
+            with patch('tools.codex_alignment.capture.decode_body', side_effect=blocked_decode), \
+                    patch('tools.codex_alignment.capture.connect_upstream') as upstream, \
+                    patch('tools.codex_alignment.runner._run_native_command', side_effect=run_command):
+                code = native(Path('/tmp/codex'), Path(home), 'gpt-6.3-astra', cap, 10, 'compact')
+
+            if unblock_thread is not None:
+                unblock_thread.join(timeout=5)
+            if client_thread is not None:
+                client_thread.join(timeout=5)
+            self.assertFalse(client_thread.is_alive() if client_thread is not None else True)
+            self.assertEqual(client_errors, [])
+            self.assertEqual(code, 0)
+            self.assertEqual(calls, ['primer'])
+            self.assertFalse(resume_started.is_set())
+            self.assertTrue(cap.handler_drain_started.is_set())
+            self.assertEqual(cap.stage, 'primer')
+            self.assertEqual(cap.errors, ['native_request_budget_exhausted'])
+            self.assertEqual(cap.active_handlers, 0)
+            upstream.assert_not_called()
+            budget = native_budget_diagnostics(cap, 'compact')
+            self.assertEqual(budget['first_exhausted_stage'], 'primer')
+            self.assertEqual([(s['stage'], s['started'], s['used'], s['rejected']) for s in budget['stages']],
+                             [('primer', True, 1, 1), ('resume', False, 0, 0)])
+
+    def test_runner_missing_compact_reasoning_is_unverified_without_gateway_replay(self):
+        class FixedDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 12, 12, 0, 0, tzinfo=tz)
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as native_home:
+            root = Path(tmp)
+            Path(native_home, 'auth.json').write_text('{}')
+            account_sha = hashlib.sha256(b'account').hexdigest()
+            snapshot = {'at': time.time(), 'running': True, 'oauth': True, 'account_available': True,
+                        'health_ok': True, 'account_id': 'account', 'proxy_id': None,
+                        'oauth_account_sha256': account_sha}
+            snapshot_path = root / 'snapshot.json'
+            snapshot_path.write_text(json.dumps(snapshot))
+            (root / 'last-release.json').write_text(json.dumps(
+                {'version': 'rust-v0.177.3', 'run': 'previous'}))
+            cfg = {
+                'state_dir': str(root), 'approved_version': '0.177.3',
+                'snapshot_file': str(snapshot_path), 'repository': 'BAIMOoo/sub2api',
+                'secret': SECRET, 'gateway_key': 'synthetic', 'gateway_url': 'http://127.0.0.1:1',
+                'observer_output': str(root / 'observer'), 'account_id': 'account',
+                'direct_egress': True, 'oauth_account_sha256': account_sha,
+                'models': {'standard': 'gpt-6.3-astra'}, 'native_home': native_home,
+                'watchdog_seconds': 300, 'native_run_max_requests': 64,
+                'max_evidence_bytes': 10 << 20, 'unavailable_modes': {},
+            }
+            release_info = {'tag_name': 'rust-v0.177.3', 'id': 1}
+            native_calls, gateway_calls = [], []
+
+            def fake_native(binary, home, model, capture, timeout, scenario='basic', **kwargs):
+                if capture.hello_only:
+                    native_calls.append('tls')
+                    capture.hellos.append({'feature': 'native'})
+                    return 0
+                native_calls.append(scenario)
+                capture.answer_verified = True
+                if scenario == 'basic':
+                    capture.begin_stage('single')
+                    self.add_capture_request(capture, 'POST', {'tools': [], 'input': []})
+                elif scenario == 'compact':
+                    capture.begin_stage('primer')
+                    self.add_capture_request(
+                        capture, 'POST', {'tools': [], 'input': [{'type': 'compaction_trigger'}]},
+                        response={'complete': True, 'compaction_output': True})
+                    capture.begin_stage('resume', reset=True)
+                    self.add_capture_request(
+                        capture, 'POST', {'tools': [], 'input': [{'type': 'compaction'}]})
+                return 0
+
+            def fake_install(directory, info, target='x86_64-unknown-linux-musl', component='codex'):
+                version = info['tag_name'].removeprefix('rust-v')
+                return Path(directory) / version / component, {'version': version}
+
+            def fake_gateway(cfg_arg, run, sample, expires, path, body, pairs=()):
+                gateway_calls.append((sample, path))
+                return {'complete': True, 'http_status': 200}
+
+            def fake_records(cfg_arg, run, sample):
+                return [{'kind': 'tls', 'data': {'feature': 'matched'}},
+                        {'kind': 'http', 'data': {'path': '/backend-api/codex/responses'}}]
+
+            with patch('tools.codex_alignment.runner.retain'), \
+                    patch('tools.codex_alignment.runner.repository_state',
+                          return_value={'conclusion': 'success'}), \
+                    patch('tools.codex_alignment.runner.release', return_value=release_info), \
+                    patch('tools.codex_alignment.runner.install', side_effect=fake_install), \
+                    patch('tools.codex_alignment.runner.prune_binaries'), \
+                    patch('tools.codex_alignment.runner.native', side_effect=fake_native), \
+                    patch('tools.codex_alignment.runner.Runner.compatibility', return_value=None), \
+                    patch('tools.codex_alignment.runner.gateway', side_effect=fake_gateway), \
+                    patch('tools.codex_alignment.runner.gateway_records', side_effect=fake_records), \
+                    patch('tools.codex_alignment.runner.compare_replay', return_value={'status': 'pass'}), \
+                    patch('tools.codex_alignment.runner.differences', return_value=[]), \
+                    patch('tools.codex_alignment.runner.datetime.datetime', FixedDateTime):
+                report = Runner(cfg).run('scheduled', 1)
+
+            run_dir = next((root / 'runs').iterdir())
+            written = json.loads((run_dir / 'report.json').read_text())
+            self.assertEqual(written, report)
+            self.assertEqual(report['status'], 'unverified')
+            self.assertEqual(native_calls, ['tls', 'basic', 'compact'])
+            basic_name = 'v0_177_3-standard-basic'
+            compact_name = 'v0_177_3-standard-compact'
+            self.assertEqual(gateway_calls, [(basic_name + '-0', '/v1/responses')])
+            compact = next(row for row in report['scenarios'] if row['name'] == compact_name)
+            self.assertEqual(compact['status'], 'unverified')
+            self.assertEqual(compact['request_alignment_status'], 'unverified')
+            self.assertEqual(compact['reason'], 'native_reasoning_id_replay_not_observed')
+            self.assertEqual(compact['coverage_gaps'], ['reasoning_id_replay_not_observed'])
+            self.assertFalse(compact['reasoning_replay_observed'])
+            self.assertEqual(compact['replays'], [])
+            self.assertIn(compact_name + ':native_reasoning_id_replay_not_observed', report['findings'])
+            self.assertEqual(json.loads((root / 'latest.json').read_text()), report)
+
+    def test_resume_budget_exhaustion_is_classified_after_successful_primer(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            Path(home, 'auth.json').write_text('{}')
+            cap = self.compact_capture(tmp)
+            calls = []
+
+            def run_command(command, work, env, captured, deadline, expected):
+                calls.append(captured.stage)
+                captured.answer_verified = True
+                if captured.stage == 'primer':
+                    self.populate_compact_primer(captured)
+                    return 0
+                for _ in range(16):
+                    self.add_capture_request(captured, 'GET')
+                with self.assertRaises(ValueError):
+                    captured.reserve('GET')
+                captured.errors.append('native_request_budget_exhausted')
+                captured.answer_verified = False
+                return 1
+
+            with patch('tools.codex_alignment.runner._run_native_command', side_effect=run_command):
+                code = native(Path('/tmp/codex'), Path(home), 'gpt-6.3-astra', cap, 10, 'compact')
+
+            requests = [request for request in cap.requests if request['method'] == 'POST']
+            budget = native_budget_diagnostics(cap, 'compact')
+            self.assertEqual(code, 1)
+            self.assertEqual(calls, ['primer', 'resume'])
+            self.assertEqual(native_failure_reason(cap, 'compact', code, requests),
+                             'native_request_budget_exhausted:resume')
+            self.assertEqual(budget['first_exhausted_stage'], 'resume')
+            self.assertEqual([(s['used'], s['rejected']) for s in budget['stages']],
+                             [(13, 0), (16, 1)])
+            self.assertEqual(budget['total_limit'], 32)
 
     def test_native_closes_stdin_with_devnull(self):
         import subprocess

@@ -25,9 +25,45 @@ from urllib.error import HTTPError
 COMPACTION_RESUME_INPUT_TYPES = frozenset({'compaction', 'compaction_summary'})
 
 
+def _begin_capture_stage(capture, stage, reset=False):
+    if getattr(capture, 'begin_stage', None) is not None:
+        capture.begin_stage(stage, reset=reset)
+
+
+def _stage_budget_exhausted(capture):
+    check = getattr(capture, 'budget_exhausted', None)
+    return bool(check()) if check is not None else False
+
+
+def native_budget_diagnostics(capture, scenario):
+    stages = ('primer', 'resume') if scenario == 'compact' else ('single',)
+    diagnostics = getattr(capture, 'budget_diagnostics', None)
+    return diagnostics(stages) if diagnostics is not None else {
+        'scope': 'per_stage' if scenario == 'compact' else 'single_stage',
+        'stages': [{'stage': stage} for stage in stages]}
+
+
+def native_failure_reason(capture, scenario, code, requests):
+    if 'native_request_budget_exhausted' in getattr(capture, 'errors', []):
+        budget = native_budget_diagnostics(capture, scenario)
+        stage = budget.get('first_exhausted_stage')
+        return 'native_request_budget_exhausted' + (':' + stage if stage else '')
+    if scenario == 'tool' and not any(tool_continuation(r['body']) for r in requests):
+        return 'native_tool_continuation_not_observed'
+    if scenario == 'compact' and not compaction_observed(requests):
+        return 'native_compact_not_observed'
+    if not capture.answer_verified:
+        return 'native_expected_answer_not_observed'
+    if code != 0 or not requests or getattr(capture, 'errors', []) or any(
+            r['status'] is None or r['status'] // 100 != 2 or not r.get('response', {}).get('complete')
+            for r in requests):
+        return 'native_capture_or_provider_incomplete'
+    return None
+
+
 def native(binary, home, model, capture, timeout, scenario='basic', *,
            reasoning_effort=None, reasoning_summary=None):
-    with tempfile.TemporaryDirectory(prefix='alignment-work-') as work, capture.serve() as proxy:
+    with tempfile.TemporaryDirectory(prefix='alignment-work-') as work:
         expected = 'OK'
         prompt = 'Reply with exactly OK. Do not use tools.'
         if scenario in {'tool', 'compact'}:
@@ -38,12 +74,6 @@ def native(binary, home, model, capture, timeout, scenario='basic', *,
                       'before using a tool. Then use the shell tool to read probe-<n>.txt using '
                       'the number you found. Do not list files or use the network. Reply with exactly '
                       'the contents of the file.')
-        env = {'PATH': str(Path(binary).parent) + ':/usr/local/bin:/usr/bin:/bin', 'HOME': str(home), 'CODEX_HOME': str(home),
-               'LANG': 'C.UTF-8', 'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy, 'ALL_PROXY': proxy,
-               'https_proxy': proxy, 'http_proxy': proxy, 'all_proxy': proxy, 'NO_PROXY': '', 'no_proxy': ''}
-        if not capture.hello_only:
-            env['CODEX_CA_CERTIFICATE'] = str(capture.cert)
-            env['SSL_CERT_FILE'] = str(capture.cert)
         command = [str(binary), 'exec', '--skip-git-repo-check', '--sandbox', 'read-only',
                    '--json', '-m', model, '-c', 'model_provider="openai"',
                    '-c', 'features.apps=false', '-c', 'features.plugins=false',
@@ -54,7 +84,11 @@ def native(binary, home, model, capture, timeout, scenario='basic', *,
                 command += ['-c', setting + '=' + json.dumps(value)]
         deadline = time.monotonic() + timeout
         if scenario != 'compact':
-            return _run_native_command([*command, '--ephemeral', prompt], work, env, capture, deadline, expected)
+            _begin_capture_stage(capture, 'single')
+            with capture.serve() as proxy:
+                env = _native_env(binary, capture, home, proxy)
+                return _run_native_command([*command, '--ephemeral', prompt], work, env,
+                                           capture, deadline, expected)
 
         # The puzzle must arrive after compaction, so it is a new turn in the
         # same session. Only the disposable home stores the synthetic session.
@@ -64,14 +98,34 @@ def native(binary, home, model, capture, timeout, scenario='basic', *,
                          'Do not use the network.')
         with tempfile.TemporaryDirectory(prefix='alignment-codex-home-') as isolated_home:
             Path(isolated_home, 'auth.json').symlink_to(Path(home, 'auth.json').absolute())
-            isolated_env = dict(env, HOME=isolated_home, CODEX_HOME=isolated_home)
             initial = [*command, '-c', 'model_auto_compact_token_limit=1', primer_prompt]
-            code = _run_native_command(initial, work, isolated_env, capture, deadline, primer)
+            _begin_capture_stage(capture, 'primer')
+            # Listener lifetime is the phase barrier: serve() stops accepting
+            # and drains every handler before the resume stage can begin.
+            with capture.serve() as proxy:
+                isolated_env = _native_env(binary, capture, isolated_home, proxy)
+                code = _run_native_command(initial, work, isolated_env, capture, deadline, primer)
             posts = [request for request in capture.requests if request['method'] == 'POST']
-            if code or not capture.answer_verified or not compaction_observed(posts):
+            if (code or not capture.answer_verified or not compaction_observed(posts)
+                    or _stage_budget_exhausted(capture) or getattr(capture, 'errors', [])):
                 return code
+            _begin_capture_stage(capture, 'resume', reset=True)
             resumed = [*command, 'resume', '--last', prompt]
-            return _run_native_command(resumed, work, isolated_env, capture, deadline, expected)
+            with capture.serve() as proxy:
+                isolated_env = _native_env(binary, capture, isolated_home, proxy)
+                return _run_native_command(resumed, work, isolated_env, capture, deadline, expected)
+
+
+def _native_env(binary, capture, home, proxy):
+    env = {'PATH': str(Path(binary).parent) + ':/usr/local/bin:/usr/bin:/bin',
+           'HOME': str(home), 'CODEX_HOME': str(home), 'LANG': 'C.UTF-8',
+           'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy, 'ALL_PROXY': proxy,
+           'https_proxy': proxy, 'http_proxy': proxy, 'all_proxy': proxy,
+           'NO_PROXY': '', 'no_proxy': ''}
+    if not capture.hello_only:
+        env['CODEX_CA_CERTIFICATE'] = str(capture.cert)
+        env['SSL_CERT_FILE'] = str(capture.cert)
+    return env
 
 
 def _run_native_command(command, work, env, capture, deadline, expected):
@@ -95,6 +149,8 @@ def _run_native_command(command, work, env, capture, deadline, expected):
     try:
         while proc.poll() is None:
             if capture.hello_only and capture.hellos:
+                break
+            if _stage_budget_exhausted(capture):
                 break
             if time.monotonic() >= deadline:
                 raise TimeoutError('native_deadline')
@@ -181,6 +237,42 @@ def has_input_type(body, types):
 
 def tool_continuation(body):
     return has_input_type(body, {'function_call_output', 'custom_tool_call_output', 'tool_search_output'})
+
+
+def replay_native(cfg, run, expires, directory, name, requests, tls, expected_mode):
+    replays = []
+    for i, request in enumerate(requests):
+        sample = name + '-' + str(i)
+        pairs = request['pairs']
+        account = next((v for k, v in pairs if k.lower() == 'chatgpt-account-id'), '')
+        if not account or hashlib.sha256(account.encode()).hexdigest() != cfg['oauth_account_sha256']:
+            raise ValueError('native_oauth_account_mismatch')
+        mode = mode_of(request['body'])
+        path = '/v1/responses/compact' if request['path'].endswith('/compact') else '/v1/responses'
+        result = gateway(cfg, run, sample, expires, path, request['body'], pairs)
+        records = gateway_records(cfg, run, sample)
+        captured = [r['data'] for r in records if r['kind'] == 'http' and r['data']['path'] == request['path']]
+        handshake = [r['data'] for r in records if r['kind'] == 'tls']
+        comparison = compare_replay(request['evidence'], captured[-1] if captured else None)
+        comparison.update(sample=sample, result=result, observed_mode=mode)
+        comparison['tls_diff'] = differences(
+            {k: v for k, v in tls.items() if k != 'evidence'},
+            {k: v for k, v in handshake[-1].items() if k != 'evidence'}
+        ) if tls and handshake else ['missing_tls_evidence']
+        if comparison['tls_diff']:
+            comparison['status'] = 'drift' if tls and handshake else 'unverified'
+        if not result['complete'] or any(r['kind'] == 'incomplete' for r in records):
+            comparison['provider_verified'] = False
+            if comparison['status'] != 'drift':
+                comparison['status'] = 'unverified'
+        if path == '/v1/responses' and mode != expected_mode:
+            comparison['status'] = 'unverified'
+            comparison['reason'] = 'requested_mode_not_observed'
+        for j, record in enumerate(records):
+            atomic_json(directory / name / ('gateway-%d-%d.json' % (i, j)), record)
+        replays.append(comparison)
+    states = [replay['status'] for replay in replays]
+    return replays, ('drift' if 'drift' in states else 'unverified' if 'unverified' in states else 'pass')
 
 
 def compaction_response_observed(request):
@@ -370,8 +462,11 @@ class Runner:
                         phase = time.monotonic()
                         code = native(binary, home, model, cap, min(240, expires - time.time()), scenario,
                                       **reasoning_options)
+                        budget = native_budget_diagnostics(cap, scenario)
                         row = {'name': name, 'binary': provenance, 'model': model, 'expected_mode': expected_mode,
-                               'cli_exit': code, 'answer_verified': cap.answer_verified, 'code_mode_host': host_provenance, 'native_attempts': cap.count, 'capture_errors': cap.errors,
+                               'cli_exit': code, 'answer_verified': cap.answer_verified, 'code_mode_host': host_provenance,
+                               'native_attempts': getattr(cap, 'total_count', cap.count), 'capture_errors': list(cap.errors),
+                               'budget': budget, 'budget_exhausted_stage': budget.get('first_exhausted_stage'),
                                'opaque_oauth_refresh_tunnels': cap.auth_tunnels,
                                'connection_closures': cap.connection_closures,
                                'local_websocket_refusals': cap.websocket_refusals,
@@ -379,48 +474,16 @@ class Runner:
                         requests = [r for r in cap.requests if r['method'] == 'POST']
                         reasoning_replay = (reasoning_replay_observed(requests, scenario)
                                             if scenario in {'tool', 'compact'} else None)
-                        if scenario == 'tool' and not any(tool_continuation(r['body']) for r in requests):
-                            row['reason'] = 'native_tool_continuation_not_observed'
-                        elif scenario == 'compact' and not compaction_observed(requests):
-                            row['reason'] = 'native_compact_not_observed'
-                        elif not cap.answer_verified:
-                            row['reason'] = 'native_expected_answer_not_observed'
-                        elif code != 0 or not requests or cap.errors or any(r['status'] is None or r['status'] // 100 != 2 or not r.get('response', {}).get('complete') for r in requests):
-                            row['reason'] = 'native_capture_or_provider_incomplete'
+                        reason = native_failure_reason(cap, scenario, code, requests)
+                        if reason:
+                            row['reason'] = reason
+                        elif scenario in {'tool', 'compact'} and not reasoning_replay:
+                            # Missing replay is a pre-gate: never contact the
+                            # production gateway just to downgrade afterwards.
+                            row['reason'] = 'native_reasoning_id_replay_not_observed'
                         else:
-                            for i, request in enumerate(requests):
-                                sample = name + '-' + str(i)
-                                pairs = request['pairs']
-                                account = next((v for k, v in pairs if k.lower() == 'chatgpt-account-id'), '')
-                                if not account or hashlib.sha256(account.encode()).hexdigest() != self.cfg['oauth_account_sha256']:
-                                    raise ValueError('native_oauth_account_mismatch')
-                                mode = mode_of(request['body'])
-                                path = '/v1/responses/compact' if request['path'].endswith('/compact') else '/v1/responses'
-                                result = gateway(self.cfg, run, sample, expires, path, request['body'], pairs)
-                                records = gateway_records(self.cfg, run, sample)
-                                captured = [r['data'] for r in records if r['kind'] == 'http' and r['data']['path'] == request['path']]
-                                handshake = [r['data'] for r in records if r['kind'] == 'tls']
-                                comparison = compare_replay(request['evidence'], captured[-1] if captured else None)
-                                comparison.update(sample=sample, result=result, observed_mode=mode)
-                                comparison['tls_diff'] = differences(
-                                    {k: v for k, v in tls.items() if k != 'evidence'},
-                                    {k: v for k, v in handshake[-1].items() if k != 'evidence'}
-                                ) if tls and handshake else ['missing_tls_evidence']
-                                if comparison['tls_diff']:
-                                    comparison['status'] = 'drift' if tls and handshake else 'unverified'
-                                if not result['complete'] or any(r['kind'] == 'incomplete' for r in records):
-                                    comparison['provider_verified'] = False
-                                    if comparison['status'] != 'drift':
-                                        comparison['status'] = 'unverified'
-                                if path == '/v1/responses' and mode != expected_mode:
-                                    comparison['status'] = 'unverified'
-                                    comparison['reason'] = 'requested_mode_not_observed'
-                                # Preserve raw gateway evidence alongside this immutable report.
-                                for j, record in enumerate(records):
-                                    atomic_json(directory / name / ('gateway-%d-%d.json' % (i, j)), record)
-                                row['replays'].append(comparison)
-                            states = [r['status'] for r in row['replays']]
-                            row['status'] = 'drift' if 'drift' in states else 'unverified' if 'unverified' in states else 'pass'
+                            row['replays'], row['status'] = replay_native(
+                                self.cfg, run, expires, directory, name, requests, tls, expected_mode)
                         apply_reasoning_coverage(row, scenario, reasoning_replay)
                         row['seconds'] = round(time.monotonic() - phase, 3)
                         report['scenarios'].append(row)
