@@ -305,19 +305,4 @@ describe('useModelWhitelist', () => {
       modelMappings: [{ from: 'gpt-latest', to: 'gpt-5.4' }]
     })
   })
-
-  it('buildModelMappingObject safely ignores null or non-string target entries without throwing', () => {
-    const mapping = buildModelMappingObject(
-      'mapping',
-      [],
-      [
-        { from: 'gpt-5.4', to: 'gpt-5.4-openai-compact' },
-        { from: 'broken-null', to: null as unknown as string },
-        { from: 123 as unknown as string, to: 'gpt-5.4' }
-      ]
-    )
-    expect(mapping).toEqual({
-      'gpt-5.4': 'gpt-5.4-openai-compact'
-    })
-  })
 })

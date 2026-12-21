@@ -233,20 +233,13 @@ export async function duplicate(id: number): Promise<Account> {
   return data
 }
 
-export interface AccountUpdatePayload extends UpdateAccountRequest {
-  preserve_model_mapping?: boolean
-  preserve_compact_model_mapping?: boolean
-  append_model_mappings?: Record<string, string>
-  delete_credential_keys?: string[]
-}
-
 /**
  * Update account
  * @param id - Account ID
  * @param updates - Fields to update
  * @returns Updated account
  */
-export async function update(id: number, updates: AccountUpdatePayload): Promise<Account> {
+export async function update(id: number, updates: UpdateAccountRequest): Promise<Account> {
   const { data } = await apiClient.put<Account>(`/admin/accounts/${id}`, updates)
   return data
 }

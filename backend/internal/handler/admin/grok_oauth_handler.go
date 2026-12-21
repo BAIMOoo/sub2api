@@ -207,12 +207,8 @@ func (h *GrokOAuthHandler) RefreshAccountToken(c *gin.Context) {
 	if baseURL := strings.TrimSpace(account.GetCredential("base_url")); baseURL != "" {
 		newCredentials["base_url"] = baseURL
 	}
-	delete(newCredentials, "model_mapping")
-	delete(newCredentials, "compact_model_mapping")
 	updatedAccount, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
-		Credentials:                 newCredentials,
-		PreserveModelMapping:        true,
-		PreserveCompactModelMapping: true,
+		Credentials: newCredentials,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)

@@ -1067,6 +1067,7 @@ describe('BulkEditAccountModal', () => {
 
     await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
     await wrapper.get('#bulk-edit-priority').setValue('5')
+    await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
     await wrapper.get('#bulk-edit-intercept-warmup-enabled').setValue(true)
     await wrapper.get('#bulk-edit-intercept-warmup-body button').trigger('click')
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
@@ -1075,6 +1076,7 @@ describe('BulkEditAccountModal', () => {
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
     const [, payload] = (adminAPI.accounts.bulkUpdate as ReturnType<typeof vi.fn>).mock.calls[0]
     expect(payload.priority).toBe(5)
+    expect(payload.group_ids).toEqual([])
     expect(payload.credentials).toEqual({
       intercept_warmup_requests: true
     })

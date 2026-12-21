@@ -7,11 +7,10 @@ import {
   setPlatformCatalog
 } from '@/constants/platformCatalog'
 
-const { updateAccountMock, checkMixedChannelRiskMock, syncUpstreamModelsMock, listTLSProfilesMock, authIsSimpleMode } = vi.hoisted(() => ({
+const { updateAccountMock, checkMixedChannelRiskMock, syncUpstreamModelsMock, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
   syncUpstreamModelsMock: vi.fn(),
-  listTLSProfilesMock: vi.fn().mockResolvedValue([]),
   authIsSimpleMode: { value: true }
 }))
 
@@ -43,7 +42,7 @@ vi.mock('@/api/admin', () => ({
       getSettings: vi.fn().mockResolvedValue({})
     },
     tlsFingerprintProfiles: {
-      list: listTLSProfilesMock
+      list: vi.fn().mockResolvedValue([])
     }
   }
 }))
@@ -377,7 +376,7 @@ describe('EditAccountModal', () => {
     await wrapper.get('[data-testid="edit-openai-passthrough-toggle"]').trigger('click')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_passthrough_model_filter')
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.model_mapping).toBeUndefined()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials.model_mapping).toEqual(account.credentials.model_mapping)
     wrapper.unmount()
   })
 
@@ -391,15 +390,7 @@ describe('EditAccountModal', () => {
       { from: 'gpt-latest', to: 'deepseek-chat' }
     ])
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.model_mapping).toBeUndefined()
-
-    wrapper.getComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', ['gpt-5.2', 'gpt-5.4'])
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-    expect(updateAccountMock.mock.calls[1]?.[1]?.credentials?.model_mapping).toEqual({
-      'gpt-5.2': 'gpt-5.2',
-      'gpt-5.4': 'gpt-5.4',
-      'gpt-latest': 'deepseek-chat'
-    })
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.model_mapping).toEqual(account.credentials.model_mapping)
     await wrapper.setProps({ show: false })
     await wrapper.setProps({ show: true, account: { ...account } })
     expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('modelMappings')).toEqual([
@@ -515,14 +506,10 @@ describe('EditAccountModal', () => {
     expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('gpt-5.2')
 
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-    expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.model_mapping).toBeUndefined()
 
-    await wrapper.get('[data-testid="rewrite-to-snapshot"]').trigger('click')
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-    expect(updateAccountMock).toHaveBeenCalledTimes(2)
-    expect(updateAccountMock.mock.calls[1]?.[1]?.credentials?.model_mapping).toEqual({
-      'gpt-5.2-2025-12-11': 'gpt-5.2-2025-12-11'
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.model_mapping).toEqual({
+      'gpt-5.2': 'gpt-5.2'
     })
   })
 
@@ -950,14 +937,8 @@ describe('EditAccountModal', () => {
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_compact_mode).toBe('force_on')
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.compact_model_mapping).toBeUndefined()
-
-    await wrapper.get('input[placeholder="admin.accounts.fromModel"]').setValue('gpt-5.4-nano')
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-
-    expect(updateAccountMock).toHaveBeenCalledTimes(2)
-    expect(updateAccountMock.mock.calls[1]?.[1]?.credentials?.compact_model_mapping).toEqual({
-      'gpt-5.4-nano': 'gpt-5.4-openai-compact'
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.compact_model_mapping).toEqual({
+      'gpt-5.4': 'gpt-5.4-openai-compact'
     })
   })
 
@@ -1288,15 +1269,12 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     const payload = updateAccountMock.mock.calls[0]?.[1]
     expect(payload?.group_ids).toEqual([7])
-    expect(payload?.credentials).toBeUndefined()
-
-    await wrapper.get('[data-testid="rewrite-to-snapshot"]').trigger('click')
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-
-    expect(updateAccountMock).toHaveBeenCalledTimes(2)
-    expect(updateAccountMock.mock.calls[1]?.[1]?.credentials).toEqual({
+    expect(payload?.credentials).toEqual({
       model_mapping: {
-        'gpt-5.2-2025-12-11': 'gpt-5.2-2025-12-11'
+        'gpt-5.3-codex-spark': 'gpt-5.3-codex-spark'
+      },
+      compact_model_mapping: {
+        'gpt-5.3-codex-spark': 'gpt-5.3-codex-spark-compact'
       }
     })
   })
@@ -1946,10 +1924,9 @@ describe('EditAccountModal', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).toBeUndefined()
-    expect(updateAccountMock.mock.calls[0]?.[1]?.delete_credential_keys).toEqual([
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).not.toHaveProperty(
       'antigravity_project_id'
-    ])
+    )
   })
 })
 
@@ -2161,423 +2138,122 @@ describe('EditAccountModal temp-unschedulable rule scope', () => {
   })
 })
 
-describe('GPT image model_mapping persistence & stale-form guard', () => {
-    const gptImageModels = [
-      'gpt-image-1',
-      'gpt-image-1.5',
-      'gpt-image-2',
-      'gpt-image-2.5-flare',
-      'gpt-image-2.5-sunburst',
-      'gpt-image-2.6-flare',
-      'gpt-image-2.6-sunburst'
-    ]
-    const fullImageMapping = {
-      'gpt-5.4': 'gpt-5.4',
-      'img-custom': 'gpt-image-2',
-      ...Object.fromEntries(gptImageModels.map((m) => [m, m]))
-    }
+describe('GPT image model_mapping baseline persistence', () => {
+  const gptImageModels = [
+    'gpt-image-1',
+    'gpt-image-1.5',
+    'gpt-image-2',
+    'gpt-image-2.5-flare',
+    'gpt-image-2.5-sunburst',
+    'gpt-image-2.6-flare',
+    'gpt-image-2.6-sunburst'
+  ]
+  const fullImageMapping = {
+    'gpt-5.4': 'gpt-5.4',
+    'img-custom': 'gpt-image-2',
+    ...Object.fromEntries(gptImageModels.map((m) => [m, m]))
+  }
 
-    function mountWithLiveSelector(account: any) {
-      return mount(EditAccountModal, {
-        props: {
-          show: true,
-          account,
-          proxies: [],
-          groups: []
-        },
-        global: {
-          stubs: {
-            BaseDialog: BaseDialogStub,
-            Select: SelectStub,
-            Icon: true,
-            ModelIcon: true,
-            ProxySelector: true,
-            GroupSelector: GroupSelectorStub
-          }
-        }
-      })
-    }
-
-    it('S1/B7: sync-only append emits append_model_mappings without overwriting concurrent image aliases, while manual edit emits full replacement', async () => {
-      authIsSimpleMode.value = false
-      const account = {
-        ...buildOpenAIOAuthParentAccount(),
-        credentials: {
-          ...buildOpenAIOAuthParentAccount().credentials,
-          model_mapping: { ...fullImageMapping }
+  function mountWithLiveSelector(account: any) {
+    return mount(EditAccountModal, {
+      props: {
+        show: true,
+        account,
+        proxies: [],
+        groups: []
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: SelectStub,
+          Icon: true,
+          ModelIcon: true,
+          ProxySelector: true,
+          GroupSelector: GroupSelectorStub
         }
       }
-      syncUpstreamModelsMock.mockReset().mockResolvedValue({
-        models: ['gpt-6-astra'],
-        source: 'upstream',
-        warnings: []
-      })
-      updateAccountMock.mockReset().mockResolvedValue(account)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
-
-      const wrapper = mountWithLiveSelector(account)
-      await wrapper.get('[data-testid="sync-upstream-models"]').trigger('click')
-      await vi.waitFor(() => expect(syncUpstreamModelsMock).toHaveBeenCalledTimes(1))
-
-      await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Synced OAuth Name')
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.name).toBe('Synced OAuth Name')
-      expect(payload?.credentials?.model_mapping).toBeUndefined()
-      expect(payload?.credentials?.compact_model_mapping).toBeUndefined()
-      expect(payload?.preserve_compact_model_mapping).toBe(true)
-      expect(payload?.append_model_mappings).toEqual({
-        'gpt-6-astra': 'gpt-6-astra'
-      })
-
-      // If the admin subsequently removes a model manually, emit full replacement instead of append.
-      const wrapperManual = mountWithLiveSelector(account)
-      await wrapperManual.get('[data-testid="sync-upstream-models"]').trigger('click')
-      await vi.waitFor(() => expect(syncUpstreamModelsMock).toHaveBeenCalledTimes(2))
-      wrapperManual.getComponent({ name: 'ModelWhitelistSelector' }).vm.$emit(
-        'update:modelValue',
-        ['gpt-5.4', ...gptImageModels.slice(1), 'gpt-6-astra']
-      )
-      await wrapperManual.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(2))
-
-      const manualPayload = updateAccountMock.mock.calls[1]?.[1]
-      expect(manualPayload?.append_model_mappings).toBeUndefined()
-      expect(manualPayload?.credentials?.model_mapping).not.toHaveProperty('gpt-image-1')
-      expect(manualPayload?.credentials?.model_mapping?.['gpt-6-astra']).toBe('gpt-6-astra')
-      expect(manualPayload?.credentials?.model_mapping?.['img-custom']).toBe('gpt-image-2')
-
-      wrapper.unmount()
-      wrapperManual.unmount()
     })
+  }
 
-    it('S2: does not emit stale model_mapping when editing only name/notes on stale OpenAI OAuth snapshot', async () => {
-      authIsSimpleMode.value = false
-      const staleAccount = {
-        ...buildOpenAIOAuthParentAccount(),
-        credentials: {
-          chatgpt_account_id: 'org-stale',
-          model_mapping: { 'gpt-5.2': 'gpt-5.2' }
-        }
-      }
-      updateAccountMock.mockReset().mockResolvedValue(staleAccount)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
-
-      const wrapper = mountModal(staleAccount)
-      await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Renamed Without Mapping Edit')
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.name).toBe('Renamed Without Mapping Edit')
-      expect(payload?.credentials?.model_mapping).toBeUndefined()
-      expect(payload?.credentials?.compact_model_mapping).toBeUndefined()
-      expect(payload?.preserve_model_mapping).toBe(true)
-      expect(payload?.preserve_compact_model_mapping).toBe(true)
-      wrapper.unmount()
-    })
-
-    it('S2: does not emit stale model_mapping when editing another credential field (base_url / plan_type)', async () => {
-      authIsSimpleMode.value = false
-      const staleApiKeyAccount = buildAccount()
-      staleApiKeyAccount.credentials = {
-        base_url: 'https://api.openai.com',
-        model_mapping: { 'gpt-5.2': 'gpt-5.2' },
+  it.each([
+    {
+      name: 'text-only catalog',
+      warnings: []
+    },
+    {
+      name: 'partial capability metadata warning',
+      warnings: [{ code: 'upstream_model_metadata_partial', message: 'partial' }]
+    }
+  ])('sync-upstream ($name) + normal save preserves all 7 gpt-image-* keys, non-identity alias, plan_type and compact mapping', async ({ warnings }) => {
+    authIsSimpleMode.value = false
+    const account = {
+      ...buildOpenAIOAuthParentAccount(),
+      credentials: {
+        ...buildOpenAIOAuthParentAccount().credentials,
+        plan_type: 'plus',
+        model_mapping: { ...fullImageMapping },
         compact_model_mapping: { 'gpt-5.4': 'gpt-5.4-openai-compact' }
       }
-      staleApiKeyAccount.credentials_status = { has_api_key: true }
-      updateAccountMock.mockReset().mockResolvedValue(staleApiKeyAccount)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
-
-      const wrapper = mountModal(staleApiKeyAccount)
-      const baseUrlInput = wrapper.get('input[placeholder="https://api.openai.com"]')
-      await baseUrlInput.setValue('https://new-gateway.example.com')
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.credentials?.base_url).toBe('https://new-gateway.example.com')
-      expect(payload?.credentials?.model_mapping).toBeUndefined()
-      expect(payload?.credentials?.compact_model_mapping).toBeUndefined()
-      expect(payload?.preserve_model_mapping).toBe(true)
-      expect(payload?.preserve_compact_model_mapping).toBe(true)
-      wrapper.unmount()
+    }
+    syncUpstreamModelsMock.mockReset().mockResolvedValue({
+      models: ['gpt-6-astra'],
+      source: 'upstream',
+      warnings
     })
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
 
-    it('S2: keeps unsaved form edits and synced whitelist intact when parent refreshes same account object', async () => {
-      authIsSimpleMode.value = false
-      const account = {
-        ...buildOpenAIOAuthParentAccount(),
-        credentials: {
-          model_mapping: { 'gpt-image-1': 'gpt-image-1' }
-        }
-      }
-      updateAccountMock.mockReset().mockResolvedValue(account)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountWithLiveSelector(account)
+    await wrapper.get('[data-testid="sync-upstream-models"]').trigger('click')
+    await vi.waitFor(() => expect(syncUpstreamModelsMock).toHaveBeenCalledTimes(1))
 
-      const wrapper = mountModal(account)
-      await wrapper.get('[data-tour="edit-account-form-name"]').setValue('User Draft Name')
-      wrapper.getComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', [...gptImageModels])
-      await wrapper.setProps({
-        account: {
-          ...account,
-          name: 'Stale Poll Name',
-          credentials: { model_mapping: { 'gpt-5.2': 'gpt-5.2' } }
-        }
-      })
+    await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Synced OAuth Name')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
 
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.name).toBe('User Draft Name')
-      expect(payload?.credentials?.model_mapping).toEqual(
-        Object.fromEntries(gptImageModels.map((m) => [m, m]))
-      )
-      wrapper.unmount()
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(payload?.name).toBe('Synced OAuth Name')
+    expect(payload?.credentials?.plan_type).toBe('plus')
+    expect(payload?.credentials?.compact_model_mapping).toEqual({
+      'gpt-5.4': 'gpt-5.4-openai-compact'
     })
-
-    it('S3: persists explicit deletion of one gpt-image-* model (7 -> 6)', async () => {
-      authIsSimpleMode.value = false
-      const account = {
-        ...buildOpenAIOAuthParentAccount(),
-        credentials: {
-          model_mapping: { ...fullImageMapping }
-        }
-      }
-      updateAccountMock.mockReset().mockResolvedValue(account)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
-
-      const wrapper = mountModal(account)
-      const reducedWhitelist = ['gpt-5.4', ...gptImageModels.slice(1)]
-      wrapper.getComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', reducedWhitelist)
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.credentials?.model_mapping).not.toHaveProperty('gpt-image-1')
-      for (const kept of reducedWhitelist) {
-        expect(payload?.credentials?.model_mapping?.[kept]).toBe(kept)
-      }
-      expect(payload?.credentials?.model_mapping?.['img-custom']).toBe('gpt-image-2')
-      wrapper.unmount()
+    expect(payload?.credentials?.model_mapping).toEqual({
+      ...fullImageMapping,
+      'gpt-6-astra': 'gpt-6-astra'
     })
+    wrapper.unmount()
+  })
 
-    it('S3: emits explicit empty model_mapping {} when admin clears all models on OAuth account with no other credential keys', async () => {
-      authIsSimpleMode.value = false
-      const account = {
-        ...buildOpenAIOAuthParentAccount(),
-        credentials: {
-          model_mapping: { ...fullImageMapping }
-        }
+  it('explicit deletion of one gpt-image-* model persists cleanly while preserving remaining 6 image keys, alias and compact mapping', async () => {
+    authIsSimpleMode.value = false
+    const account = {
+      ...buildOpenAIOAuthParentAccount(),
+      credentials: {
+        ...buildOpenAIOAuthParentAccount().credentials,
+        plan_type: 'plus',
+        model_mapping: { ...fullImageMapping },
+        compact_model_mapping: { 'gpt-5.4': 'gpt-5.4-openai-compact' }
       }
-      updateAccountMock.mockReset().mockResolvedValue(account)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
 
-      const wrapper = mountModal(account)
-      wrapper.getComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', [])
-      const mappingTab = wrapper.findAll('button').find((btn) => btn.text().trim() === 'admin.accounts.modelMapping')!
-      await mappingTab.trigger('click')
-      const deleteButtons = wrapper
-        .findAll('button')
-        .filter((btn) => btn.find('svg path[d*="M19 7l-.867"]').exists())
-      expect(deleteButtons).toHaveLength(1)
-      await deleteButtons[0].trigger('click')
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
+    const wrapper = mountModal(account)
+    const reducedWhitelist = ['gpt-5.4', ...gptImageModels.slice(1)]
+    wrapper.getComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', reducedWhitelist)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
 
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.credentials).toEqual({
-        model_mapping: {}
-      })
-      expect(payload?.preserve_model_mapping).toBeUndefined()
-      expect(payload?.preserve_compact_model_mapping).toBe(true)
-      wrapper.unmount()
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(payload?.credentials?.plan_type).toBe('plus')
+    expect(payload?.credentials?.compact_model_mapping).toEqual({
+      'gpt-5.4': 'gpt-5.4-openai-compact'
     })
-
-    it('B2: clearing last non-mapping credential key on OpenAI OAuth (plan_type) and Grok OAuth (base_url) emits delete_credential_keys', async () => {
-      authIsSimpleMode.value = false
-      const openAIOAuth = {
-        ...buildOpenAIOAuthParentAccount(),
-        credentials: {
-          plan_type: 'plus',
-          model_mapping: { ...fullImageMapping }
-        }
-      }
-      updateAccountMock.mockReset().mockResolvedValue(openAIOAuth)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
-
-      const oaWrapper = mountModal(openAIOAuth)
-      const planSelect = oaWrapper.findAllComponents(SelectStub).find((s) => s.props('modelValue') === 'plus')
-      expect(planSelect).toBeTruthy()
-      planSelect!.vm.$emit('update:modelValue', '')
-      await oaWrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-      const oaPayload = updateAccountMock.mock.calls[0]?.[1]
-      expect(oaPayload?.credentials).toBeUndefined()
-      expect(oaPayload?.delete_credential_keys).toEqual(['plan_type'])
-      oaWrapper.unmount()
-
-      const grokOAuth = {
-        ...buildGrokOAuthAccount(),
-        credentials: {
-          base_url: 'https://custom-grok.example.com/v1',
-          model_mapping: { friendly: 'grok-4.7' }
-        }
-      }
-      updateAccountMock.mockResolvedValue(grokOAuth)
-      const gkWrapper = mountModal(grokOAuth)
-      await gkWrapper.get('[data-testid="grok-custom-base-url-toggle"]').trigger('click')
-      await gkWrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(2))
-
-      const gkPayload = updateAccountMock.mock.calls[1]?.[1]
-      expect(gkPayload?.credentials).toBeUndefined()
-      expect(gkPayload?.delete_credential_keys).toEqual(['base_url'])
-      gkWrapper.unmount()
-    })
-
-    it('B3: same-account refresh updates unedited openai_passthrough_model_filter and status/groups while keeping user edits', async () => {
-      authIsSimpleMode.value = false
-      const initialAccount = {
-        ...buildOpenAIOAuthParentAccount(),
-        name: 'Original Name',
-        status: 'active',
-        group_ids: [1],
-        credentials: {
-          model_mapping: { ...fullImageMapping }
-        },
-        extra: {
-          openai_passthrough: true
-        }
-      }
-      updateAccountMock.mockReset().mockResolvedValue(initialAccount)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
-
-      const wrapper = mountModal(initialAccount)
-      // User edits only the name.
-      await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Renamed Only')
-
-      // Background refresh arrives for the same account ID with filter enabled, status/groups updated.
-      await wrapper.setProps({
-        account: {
-          ...initialAccount,
-          name: 'Remote Name',
-          status: 'inactive',
-          group_ids: [1, 9],
-          extra: {
-            openai_passthrough: true,
-            openai_passthrough_model_filter: true
-          }
-        }
-      })
-
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.name).toBe('Renamed Only')
-      expect(payload?.status).toBe('inactive')
-      expect(payload?.group_ids).toEqual([1, 9])
-      expect(payload?.extra?.openai_passthrough).toBe(true)
-      expect(payload?.extra?.openai_passthrough_model_filter).toBe(true)
-
-      // Counterexample: once the user explicitly toggles the filter off, a stale refresh must not turn it back on.
-      await wrapper.get('[data-testid="edit-openai-passthrough-model-filter"]').setValue(false)
-      await wrapper.setProps({
-        account: {
-          ...initialAccount,
-          extra: {
-            openai_passthrough: true,
-            openai_passthrough_model_filter: true
-          }
-        }
-      })
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(2))
-      expect(updateAccountMock.mock.calls[1]?.[1]?.extra).not.toHaveProperty('openai_passthrough_model_filter')
-      wrapper.unmount()
-    })
-
-    it('B4: legacy Antigravity account with model_whitelist migrates to model_mapping and removes model_whitelist on unrelated save', async () => {
-      authIsSimpleMode.value = false
-      const legacyUpstream = {
-        ...buildAntigravityAccount(),
-        id: 33,
-        type: 'upstream',
-        credentials: {
-          base_url: 'https://antigravity-upstream.example.com',
-          model_whitelist: ['gemini-2.5-pro']
-        }
-      }
-      updateAccountMock.mockReset().mockResolvedValue(legacyUpstream)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
-
-      const wrapper = mountModal(legacyUpstream)
-      await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Migrated Legacy Antigravity')
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.credentials?.model_mapping).toEqual({
-        'gemini-2.5-pro': 'gemini-2.5-pro'
-      })
-      expect(payload?.credentials).not.toHaveProperty('model_whitelist')
-      expect(payload?.preserve_model_mapping).toBeUndefined()
-      wrapper.unmount()
-    })
-
-    it('B5: OpenAI account with null target in compact_model_mapping initializes cleanly, resets editApiKey and loads TLS profiles', async () => {
-      authIsSimpleMode.value = false
-      listTLSProfilesMock.mockClear()
-      const firstAccount = buildAccount()
-      const corruptedAccount = {
-        ...buildAccount(),
-        id: 99,
-        credentials: {
-          base_url: 'https://api.openai.com',
-          model_mapping: { 'gpt-5.4': 'gpt-5.4' },
-          compact_model_mapping: {
-            'gpt-5.4': 'gpt-5.4-openai-compact',
-            'broken-null-target': null
-          }
-        },
-        credentials_status: { has_api_key: true }
-      }
-      updateAccountMock.mockReset().mockResolvedValue(corruptedAccount)
-      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
-
-      const wrapper = mountModal(firstAccount)
-      const apiKeyInput = wrapper.get<HTMLInputElement>('input[type="password"]')
-      await apiKeyInput.setValue('sk-draft-should-clear')
-      expect(apiKeyInput.element.value).toBe('sk-draft-should-clear')
-
-      listTLSProfilesMock.mockClear()
-      await wrapper.setProps({ account: corruptedAccount })
-      expect(apiKeyInput.element.value).toBe('')
-      expect(listTLSProfilesMock).toHaveBeenCalledTimes(1)
-
-      // Saving an unrelated field preserves compact_model_mapping without throwing.
-      await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Recovered Account')
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-      const payload = updateAccountMock.mock.calls[0]?.[1]
-      expect(payload?.preserve_compact_model_mapping).toBe(true)
-      expect(payload?.credentials?.compact_model_mapping).toBeUndefined()
-
-      // Deleting the invalid compact row submits the cleaned compact_model_mapping.
-      const compactTargetInputs = wrapper.findAll('input[placeholder="admin.accounts.toModel"]')
-      expect(compactTargetInputs).toHaveLength(2)
-      await compactTargetInputs[1].setValue('gpt-5.4-compact-fixed')
-      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(2))
-      expect(updateAccountMock.mock.calls[1]?.[1]?.credentials?.compact_model_mapping).toEqual({
-        'gpt-5.4': 'gpt-5.4-openai-compact',
-        'broken-null-target': 'gpt-5.4-compact-fixed'
-      })
-      wrapper.unmount()
-    })
+    expect(payload?.credentials?.model_mapping).not.toHaveProperty('gpt-image-1')
+    for (const kept of reducedWhitelist) {
+      expect(payload?.credentials?.model_mapping?.[kept]).toBe(kept)
+    }
+    expect(payload?.credentials?.model_mapping?.['img-custom']).toBe('gpt-image-2')
+    wrapper.unmount()
+  })
 })

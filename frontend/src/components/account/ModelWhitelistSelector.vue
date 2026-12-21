@@ -179,7 +179,6 @@ const emit = defineEmits<{
   'update:modelValue': [value: string[]]
   'upstream-synced': []
   'upstream-sync-finished': []
-  'upstream-models-added': [models: string[]]
 }>()
 
 const appStore = useAppStore()
@@ -347,19 +346,14 @@ const syncUpstreamModels = async () => {
     }
 
     const newModels = [...props.modelValue]
-    const newlyAddedModels: string[] = []
     let addedCount = 0
     for (const model of upstreamModels) {
       if (!newModels.includes(model)) {
         newModels.push(model)
-        newlyAddedModels.push(model)
         addedCount += 1
       }
     }
 
-    if (newlyAddedModels.length > 0) {
-      emit('upstream-models-added', newlyAddedModels)
-    }
     emit('update:modelValue', newModels)
     const warnings = result.warnings ?? []
     const hasPartialMetadata = warnings.some(

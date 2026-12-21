@@ -1101,8 +1101,8 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
     const payload = updateAccountMock.mock.calls[0]?.[1]
     expect(payload?.credentials?.base_url).toBe('https://draft.example.com')
-    expect(payload?.credentials?.model_mapping).toBeUndefined()
-    expect(payload?.append_model_mappings).toEqual({
+    expect(payload?.credentials?.model_mapping).toEqual({
+      'keep-local': 'keep-local',
       'new-catalog-id': 'new-catalog-id'
     })
     expect(payload?.credentials?.grok_model_diagnostics).toBeUndefined()
@@ -1134,8 +1134,8 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
     const payload = updateAccountMock.mock.calls[0]?.[1]
     expect(payload?.credentials?.base_url).toBe('https://draft-api.example.com')
-    expect(payload?.credentials?.model_mapping).toBeUndefined()
-    expect(payload?.preserve_model_mapping).toBe(true)
+    expect(payload?.credentials?.model_mapping).toEqual({ friendly: 'grok-4.7' })
+    expect(JSON.stringify(payload?.credentials?.model_mapping)).not.toContain('new-catalog-id')
     expect(payload?.credentials?.grok_model_diagnostics).toBeUndefined()
   })
 

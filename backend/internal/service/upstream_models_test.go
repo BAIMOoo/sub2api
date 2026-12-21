@@ -1293,14 +1293,16 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 		svc := NewAccountTestService(repo, nil, nil, nil, nil, upstream, &config.Config{
 			Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}},
 		}, nil)
+		initialCompact := map[string]any{"gpt-5.4": "gpt-5.4-openai-compact"}
 		account := &Account{
 			ID:       301,
 			Platform: PlatformOpenAI,
 			Type:     AccountTypeOAuth,
 			Credentials: map[string]any{
-				"access_token":       "tok",
-				"chatgpt_account_id": "org-img",
-				"model_mapping":      cloneMappings(),
+				"access_token":          "tok",
+				"chatgpt_account_id":    "org-img",
+				"model_mapping":         cloneMappings(),
+				"compact_model_mapping": map[string]any{"gpt-5.4": "gpt-5.4-openai-compact"},
 			},
 			Extra: map[string]any{},
 		}
@@ -1310,6 +1312,7 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 		require.Equal(t, []string{"gpt-6-astra"}, catalog.Models)
 		require.Empty(t, catalog.Warnings)
 		require.Equal(t, initialMappings, account.Credentials["model_mapping"])
+		require.Equal(t, initialCompact, account.Credentials["compact_model_mapping"])
 		require.NotNil(t, repo.updates)
 		encoded, err := json.Marshal(repo.updates[UpstreamModelMetadataExtraKey])
 		require.NoError(t, err)
@@ -1317,6 +1320,8 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 		require.NoError(t, json.Unmarshal(encoded, &snapshot))
 		require.Contains(t, snapshot.Models, "gpt-6-astra")
 		require.Contains(t, snapshot.Models, "gpt-5.4")
+		require.Equal(t, int64(200000), snapshot.Models["gpt-6-astra"].ContextWindow)
+		require.Equal(t, int64(200000), snapshot.Models["gpt-5.4"].ContextWindow)
 		for _, imgModel := range []string{
 			"gpt-image-1", "gpt-image-1.5", "gpt-image-2",
 			"gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
@@ -1331,9 +1336,21 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 			"source": "upstream",
 			"models": map[string]any{
 				"gpt-5.4": map[string]any{
-					"id":             "gpt-5.4",
-					"display_name":   "GPT-5.4 Existing",
-					"context_window": 200000,
+					"id":                     "gpt-5.4",
+					"display_name":           "GPT-5.4 Existing",
+					"context_window":         200000,
+					"minimal_client_version": "0.177.0",
+					"codex_tool_capabilities": map[string]any{
+						"apply_patch_tool_type": "freeform",
+					},
+				},
+				"gpt-unlisted-text": map[string]any{
+					"id":                         "gpt-unlisted-text",
+					"display_name":               "GPT Unlisted Seed",
+					"reasoning":                  true,
+					"supported_reasoning_levels": []string{"low"},
+					"input_modalities":           []string{"text"},
+					"context_window":             128000,
 				},
 			},
 		}
@@ -1390,8 +1407,14 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 			var snapshot UpstreamModelMetadataSnapshot
 			require.NoError(t, json.Unmarshal(encoded, &snapshot))
 			require.Contains(t, snapshot.Models, "gpt-6-astra")
+			require.Equal(t, int64(200000), snapshot.Models["gpt-6-astra"].ContextWindow)
 			require.Contains(t, snapshot.Models, "gpt-5.4")
 			require.Equal(t, int64(200000), snapshot.Models["gpt-5.4"].ContextWindow)
+			require.Equal(t, "0.177.0", snapshot.Models["gpt-5.4"].MinimalClientVersion)
+			require.Equal(t, json.RawMessage(`"freeform"`), snapshot.Models["gpt-5.4"].CodexToolCapabilities["apply_patch_tool_type"])
+			require.Contains(t, snapshot.Models, "gpt-unlisted-text")
+			require.Equal(t, "GPT Unlisted Seed", snapshot.Models["gpt-unlisted-text"].DisplayName)
+			require.Equal(t, int64(128000), snapshot.Models["gpt-unlisted-text"].ContextWindow)
 			account.Extra[UpstreamModelMetadataExtraKey] = repo.updates[UpstreamModelMetadataExtraKey]
 		}
 	})
