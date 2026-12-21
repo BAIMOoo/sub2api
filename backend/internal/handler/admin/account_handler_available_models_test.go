@@ -604,3 +604,70 @@ func TestAccountHandlerGetAvailableModels_TypeSafeOnlyReturnsJev(t *testing.T) {
 		require.Equal(t, "jev-latest", resp.Data[0].ID)
 	}
 }
+
+func TestAccountHandlerSyncUpstreamAndUpdatePreservesGPTImageMappings(t *testing.T) {
+	initialMapping := map[string]any{
+		"gpt-5.4":                "gpt-5.4",
+		"img-custom":             "gpt-image-2",
+		"gpt-image-1":            "gpt-image-1",
+		"gpt-image-1.5":          "gpt-image-1.5",
+		"gpt-image-2":            "gpt-image-2",
+		"gpt-image-2.5-flare":    "gpt-image-2.5-flare",
+		"gpt-image-2.5-sunburst": "gpt-image-2.5-sunburst",
+		"gpt-image-2.6-flare":    "gpt-image-2.6-flare",
+		"gpt-image-2.6-sunburst": "gpt-image-2.6-sunburst",
+	}
+
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:       77,
+			Name:     "openai-oauth",
+			Platform: service.PlatformOpenAI,
+			Type:     service.AccountTypeOAuth,
+			Status:   service.StatusActive,
+			Credentials: map[string]any{
+				"access_token":  "tok",
+				"model_mapping": initialMapping,
+			},
+			Extra: map[string]any{},
+		},
+	}
+
+	upstream := &syncUpstreamHTTPUpstream{
+		responses: []*http.Response{
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"}]}`)),
+			},
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"openai":{"id":"openai","api":"https://chatgpt.com/backend-api/codex","models":{"gpt-6-astra":{"id":"gpt-6-astra","name":"GPT-6 Astra","reasoning":true,"modalities":{"input":["text"],"output":["text"]},"limit":{"context":200000}},"gpt-5.4":{"id":"gpt-5.4","name":"GPT-5.4","reasoning":true,"modalities":{"input":["text","image"],"output":["text"]},"limit":{"context":200000}}}}}`)),
+			},
+		},
+	}
+
+	router := setupSyncUpstreamModelsRouter(svc, upstream)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/77/models/sync-upstream", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	require.Equal(t, initialMapping, svc.account.Credentials["model_mapping"])
+
+	// Subsequent handler Update with only unrelated field does not populate Credentials.
+	h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	gin.SetMode(gin.TestMode)
+	putRouter := gin.New()
+	putRouter.PUT("/api/v1/admin/accounts/:id", h.Update)
+
+	putRec := httptest.NewRecorder()
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/admin/accounts/77", strings.NewReader(`{"name":"renamed-after-sync"}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	putRouter.ServeHTTP(putRec, putReq)
+	require.Equal(t, http.StatusOK, putRec.Code)
+	require.NotNil(t, svc.lastUpdateAccountInput)
+	require.Equal(t, "renamed-after-sync", svc.lastUpdateAccountInput.Name)
+	require.Nil(t, svc.lastUpdateAccountInput.Credentials)
+}

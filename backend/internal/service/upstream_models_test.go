@@ -1242,3 +1242,194 @@ func TestMatchModelsDevProviderOfficialHostsWithoutAPI(t *testing.T) {
 	}}
 	require.False(t, upstreamCatalogNeedsRegistry(capabilitySyncModelIDs([]string{"gpt-6-astra", "gpt-image-2"}), metadata))
 }
+
+func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *testing.T) {
+	initialMappings := map[string]any{
+		"gpt-5.4":                "gpt-5.4",
+		"img-custom":             "gpt-image-2",
+		"gpt-image-1":            "gpt-image-1",
+		"gpt-image-1.5":          "gpt-image-1.5",
+		"gpt-image-2":            "gpt-image-2",
+		"gpt-image-2.5-flare":    "gpt-image-2.5-flare",
+		"gpt-image-2.5-sunburst": "gpt-image-2.5-sunburst",
+		"gpt-image-2.6-flare":    "gpt-image-2.6-flare",
+		"gpt-image-2.6-sunburst": "gpt-image-2.6-sunburst",
+	}
+	cloneMappings := func() map[string]any {
+		out := make(map[string]any, len(initialMappings))
+		for k, v := range initialMappings {
+			out[k] = v
+		}
+		return out
+	}
+
+	registryPayload := `{
+		"openai": {
+			"id": "openai",
+			"api": "https://chatgpt.com/backend-api/codex",
+			"models": {
+				"gpt-6-astra": {"id": "gpt-6-astra", "name": "GPT-6 Astra", "reasoning": true, "reasoning_options": [{"type":"effort","values":["low","medium","high","xhigh","max"]}], "modalities": {"input": ["text"], "output": ["text"]}, "limit": {"context": 200000, "output": 32768}},
+				"gpt-5.4": {"id": "gpt-5.4", "name": "GPT-5.4", "reasoning": true, "reasoning_options": [{"type":"effort","values":["low","medium","high"]}], "modalities": {"input": ["text", "image"], "output": ["text"]}, "limit": {"context": 200000, "output": 32768}}
+			}
+		}
+	}`
+
+	t.Run("text-only catalog preserves all 7 gpt-image-* and non-identity alias", func(t *testing.T) {
+		repo := &upstreamModelMetadataRepoStub{accountID: 301}
+		upstream := &httpUpstreamRecorder{
+			responses: []*http.Response{
+				{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"}]}`)),
+				},
+				{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(registryPayload)),
+				},
+			},
+		}
+		svc := NewAccountTestService(repo, nil, nil, nil, nil, upstream, &config.Config{
+			Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}},
+		}, nil)
+		account := &Account{
+			ID:       301,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":       "tok",
+				"chatgpt_account_id": "org-img",
+				"model_mapping":      cloneMappings(),
+			},
+			Extra: map[string]any{},
+		}
+
+		catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, []string{"gpt-6-astra"}, catalog.Models)
+		require.Empty(t, catalog.Warnings)
+		require.Equal(t, initialMappings, account.Credentials["model_mapping"])
+		require.NotNil(t, repo.updates)
+		encoded, err := json.Marshal(repo.updates[UpstreamModelMetadataExtraKey])
+		require.NoError(t, err)
+		var snapshot UpstreamModelMetadataSnapshot
+		require.NoError(t, json.Unmarshal(encoded, &snapshot))
+		require.Contains(t, snapshot.Models, "gpt-6-astra")
+		require.Contains(t, snapshot.Models, "gpt-5.4")
+		for _, imgModel := range []string{
+			"gpt-image-1", "gpt-image-1.5", "gpt-image-2",
+			"gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+			"gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
+		} {
+			require.NotContains(t, snapshot.Models, imgModel)
+		}
+	})
+
+	t.Run("partial metadata preserves mappings and server metadata", func(t *testing.T) {
+		repo := &upstreamModelMetadataRepoStub{accountID: 302}
+		upstream := &httpUpstreamRecorder{
+			responses: []*http.Response{
+				{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"},{"slug":"gpt-unlisted-text"}]}`)),
+				},
+				{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(registryPayload)),
+				},
+			},
+		}
+		svc := NewAccountTestService(repo, nil, nil, nil, nil, upstream, &config.Config{
+			Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}},
+		}, nil)
+		account := &Account{
+			ID:       302,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":  "tok",
+				"model_mapping": cloneMappings(),
+			},
+			Extra: map[string]any{},
+		}
+
+		catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+		require.NoError(t, err)
+		require.Equal(t, initialMappings, account.Credentials["model_mapping"])
+		require.NotEmpty(t, catalog.Warnings)
+		require.Equal(t, UpstreamModelMetadataPartialCode, catalog.Warnings[0].Code)
+		require.NotNil(t, repo.updates)
+		encoded, err := json.Marshal(repo.updates[UpstreamModelMetadataExtraKey])
+		require.NoError(t, err)
+		var snapshot UpstreamModelMetadataSnapshot
+		require.NoError(t, json.Unmarshal(encoded, &snapshot))
+		require.Contains(t, snapshot.Models, "gpt-6-astra")
+		require.Contains(t, snapshot.Models, "gpt-5.4")
+	})
+
+	t.Run("empty catalog and upstream failure preserve mappings and existing metadata", func(t *testing.T) {
+		existingMeta := map[string]any{
+			"source": "upstream",
+			"models": map[string]any{
+				"gpt-5.4": map[string]any{"id": "gpt-5.4", "context_window": 200000},
+			},
+		}
+		for _, tc := range []struct {
+			name   string
+			resp   *http.Response
+			wantOK bool
+		}{
+			{
+				name: "empty catalog",
+				resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"models":[]}`)),
+				},
+				wantOK: false,
+			},
+			{
+				name: "upstream 502",
+				resp: &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"bad gateway"}`)),
+				},
+				wantOK: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := &upstreamModelMetadataRepoStub{accountID: 303}
+				upstream := &httpUpstreamRecorder{responses: []*http.Response{tc.resp}}
+				svc := NewAccountTestService(repo, nil, nil, nil, nil, upstream, &config.Config{
+					Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}},
+				}, nil)
+				account := &Account{
+					ID:       303,
+					Platform: PlatformOpenAI,
+					Type:     AccountTypeOAuth,
+					Credentials: map[string]any{
+						"access_token":  "tok",
+						"model_mapping": cloneMappings(),
+					},
+					Extra: map[string]any{
+						UpstreamModelMetadataExtraKey: existingMeta,
+					},
+				}
+
+				_, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+				if tc.wantOK {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+				require.Equal(t, initialMappings, account.Credentials["model_mapping"])
+				require.Equal(t, existingMeta, account.Extra[UpstreamModelMetadataExtraKey])
+				require.Nil(t, repo.updates)
+			})
+		}
+	})
+}

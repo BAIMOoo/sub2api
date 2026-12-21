@@ -648,11 +648,22 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		account.Notes = normalizeAccountNotes(input.Notes)
 	}
 	if account.IsCredentialShadow() && input.Credentials != nil {
-		account.Credentials = sanitizeSparkShadowCredentials(input.Credentials)
+		if len(input.Credentials) == 0 {
+			account.Credentials = sanitizeSparkShadowCredentials(input.Credentials)
+		} else {
+			prevShadowCredentials := account.Credentials
+			nextShadow := sanitizeSparkShadowCredentials(input.Credentials)
+			mergePreservingOmittedModelMappings(prevShadowCredentials, input.Credentials, nextShadow)
+			account.Credentials = nextShadow
+		}
 	} else if len(input.Credentials) > 0 {
+		previousCredentials := account.Credentials
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
 		account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
+		// 未传入 model_mapping / compact_model_mapping 时保留库中现值，避免部分凭据编辑或旧快照回写误清；
+		// 显式传入空 map 或 nil 则清空该键，显式传入非空映射则整体替换（允许单条删除）。
+		mergePreservingOmittedModelMappings(previousCredentials, input.Credentials, account.Credentials)
 		// 校验并规范化请求头覆写配置（header 名小写化、格式检查）
 		if err := NormalizeHeaderOverrideCredentials(account.Credentials); err != nil {
 			return nil, err
@@ -1821,4 +1832,36 @@ func (s *adminServiceImpl) ForceAntigravityPrivacy(ctx context.Context, account 
 	}
 	applyAntigravityPrivacyMode(account, mode)
 	return mode
+}
+
+func mergePreservingOmittedModelMappings(prev, incoming, out map[string]any) {
+	if out == nil {
+		return
+	}
+	for _, key := range []string{"model_mapping", "compact_model_mapping"} {
+		val, hasIncoming := incoming[key]
+		if !hasIncoming {
+			if prevVal, hasPrev := prev[key]; hasPrev {
+				out[key] = prevVal
+			}
+			continue
+		}
+		if isEmptyModelMappingCredentialValue(val) {
+			delete(out, key)
+		}
+	}
+}
+
+func isEmptyModelMappingCredentialValue(raw any) bool {
+	if raw == nil {
+		return true
+	}
+	switch m := raw.(type) {
+	case map[string]any:
+		return len(m) == 0
+	case map[string]string:
+		return len(m) == 0
+	default:
+		return false
+	}
 }

@@ -4590,23 +4590,74 @@ const loadModelRestrictionFromMapping = (rawMapping?: Record<string, unknown>) =
 const buildModelRestrictionMapping = () =>
   buildModelMappingObject('combined', allowedModels.value, modelMappings.value)
 
-const applyOpenAIModelMappingCredentials = (credentials: Record<string, unknown>) => {
-  const shouldApplyModelMapping = !isOpenAIModelRestrictionDisabled.value
+const initialModelMappingSnapshot = ref<string>('')
+const initialCompactModelMappingSnapshot = ref<string>('')
 
-  if (shouldApplyModelMapping) {
-    const modelMapping = buildModelRestrictionMapping()
-    if (modelMapping) {
-      credentials.model_mapping = modelMapping
-    } else {
-      delete credentials.model_mapping
+const canonicalModelMappingKey = (mapping: Record<string, string> | null): string => {
+  if (!mapping) {
+    return ''
+  }
+  const sorted: Record<string, string> = {}
+  for (const key of Object.keys(mapping).sort()) {
+    sorted[key] = mapping[key]
+  }
+  return JSON.stringify(sorted)
+}
+
+const currentCredentialsWithoutStaleModelMappings = (): Record<string, unknown> => {
+  const credentials = { ...((props.account?.credentials as Record<string, unknown>) || {}) }
+  delete credentials.model_mapping
+  delete credentials.compact_model_mapping
+  return credentials
+}
+
+const finalizeUpdatedCredentials = (
+  credentials: Record<string, unknown>,
+  previousNonMappingCredentials: Record<string, unknown>
+): Record<string, unknown> | undefined => {
+  if (Object.keys(credentials).length > 0) {
+    return credentials
+  }
+  const removedNonMappingKey = Object.keys(previousNonMappingCredentials).some(
+    (key) => !(key in credentials)
+  )
+  return removedNonMappingKey ? {} : undefined
+}
+
+// 只在模型白名单/映射实际发生改动时写入 model_mapping（或显式空 {} 清空），
+// 避免仅编辑无关字段或弹窗持有旧快照时把服务端较新映射整包覆盖/误删。
+const applyEditableModelMappingCredentials = (
+  credentials: Record<string, unknown>,
+  options: {
+    includeCompact?: boolean
+    antigravity?: boolean
+    respectOpenAIPassthrough?: boolean
+  } = {}
+) => {
+  const currentModelMapping = options.antigravity
+    ? buildModelMappingObject('mapping', [], antigravityModelMappings.value)
+    : buildModelRestrictionMapping()
+  const canApplyModelMapping = !options.respectOpenAIPassthrough || !isOpenAIModelRestrictionDisabled.value
+  const modelMappingDirty =
+    canApplyModelMapping && canonicalModelMappingKey(currentModelMapping) !== initialModelMappingSnapshot.value
+
+  if (modelMappingDirty) {
+    if (options.antigravity) {
+      delete credentials.model_whitelist
     }
-  } else if (!credentials.model_mapping) {
+    credentials.model_mapping = currentModelMapping ?? {}
+  } else {
     delete credentials.model_mapping
   }
 
-  const compactModelMapping = buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
-  if (compactModelMapping) {
-    credentials.compact_model_mapping = compactModelMapping
+  if (options.includeCompact) {
+    const compactModelMapping = buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
+    const compactDirty = canonicalModelMappingKey(compactModelMapping) !== initialCompactModelMappingSnapshot.value
+    if (compactDirty) {
+      credentials.compact_model_mapping = compactModelMapping ?? {}
+    } else {
+      delete credentials.compact_model_mapping
+    }
   } else {
     delete credentials.compact_model_mapping
   }
@@ -5056,6 +5107,14 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     customErrorCodesEnabled.value = false
     selectedErrorCodes.value = []
   }
+  initialModelMappingSnapshot.value = canonicalModelMappingKey(
+    newAccount.platform === 'antigravity'
+      ? buildModelMappingObject('mapping', [], antigravityModelMappings.value)
+      : buildModelRestrictionMapping()
+  )
+  initialCompactModelMappingSnapshot.value = canonicalModelMappingKey(
+    buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
+  )
   editApiKey.value = ''
 }
 
@@ -5074,7 +5133,8 @@ watch(
     if (!show || !newAccount) {
       return
     }
-    if (!wasShow || newAccount !== previousAccount) {
+    // 仅在弹窗新打开或切换到不同账号时回填表单，防止后台轮询刷新同账号引用时覆盖未保存编辑。
+    if (!wasShow || newAccount.id !== previousAccount?.id) {
       syncFormFromAccount(newAccount)
       loadTLSProfiles()
     }
@@ -5702,9 +5762,8 @@ const handleSubmit = async () => {
     if (props.account.type === 'apikey') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
       const newBaseUrl = editBaseUrl.value.trim() || defaultBaseUrl.value
-      const shouldApplyModelMapping = !isOpenAIModelRestrictionDisabled.value
 
-      // Always update credentials for apikey type to handle model mapping changes
+      // Always update credentials for apikey type while preserving server model_mapping unless edited
       const newCredentials: Record<string, unknown> = {
         ...currentCredentials,
         base_url: newBaseUrl
@@ -5757,25 +5816,13 @@ const handleSubmit = async () => {
         return
       }
 
-      // Add model mapping if configured（OpenAI 开启自动透传时保留现有映射，不再编辑）
-      if (shouldApplyModelMapping) {
-        const modelMapping = buildModelRestrictionMapping()
-        if (modelMapping) {
-          newCredentials.model_mapping = modelMapping
-        } else {
-          delete newCredentials.model_mapping
-        }
-      } else if (currentCredentials.model_mapping) {
-        newCredentials.model_mapping = currentCredentials.model_mapping
-      }
+      // Add model mapping only when edited; omit unchanged model_mapping to avoid overwriting server state
+      applyEditableModelMappingCredentials(newCredentials, {
+        includeCompact: props.account.platform === 'openai',
+        respectOpenAIPassthrough: true
+      })
       if (props.account.platform === 'openai') {
         applyOpenAIEndpointCapabilities(newCredentials)
-        const compactModelMapping = buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
-        if (compactModelMapping) {
-          newCredentials.compact_model_mapping = compactModelMapping
-        } else {
-          delete newCredentials.compact_model_mapping
-        }
       }
 
       // Add pool mode if enabled
@@ -5908,13 +5955,8 @@ const handleSubmit = async () => {
       }
       newCredentials.tier_id = 'vertex'
 
-      // Add model mapping if configured
-      const modelMapping = buildModelRestrictionMapping()
-      if (modelMapping) {
-        newCredentials.model_mapping = modelMapping
-      } else {
-        delete newCredentials.model_mapping
-      }
+      // Add model mapping only when edited
+      applyEditableModelMappingCredentials(newCredentials)
 
       applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
       applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
@@ -5967,12 +6009,7 @@ const handleSubmit = async () => {
       }
 
       // Model mapping
-      const modelMapping = buildModelRestrictionMapping()
-      if (modelMapping) {
-        newCredentials.model_mapping = modelMapping
-      } else {
-        delete newCredentials.model_mapping
-      }
+      applyEditableModelMappingCredentials(newCredentials)
 
       applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
       applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
@@ -5984,7 +6021,7 @@ const handleSubmit = async () => {
     } else {
       // For oauth/setup-token types, only update intercept_warmup_requests if changed
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
-      const newCredentials: Record<string, unknown> = { ...currentCredentials }
+      const newCredentials = currentCredentialsWithoutStaleModelMappings()
 
       applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
       applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
@@ -5992,36 +6029,42 @@ const handleSubmit = async () => {
         return
       }
 
-      updatePayload.credentials = newCredentials
+      const finalized = isSparkShadow.value
+        ? (Object.keys(newCredentials).length > 0 ? newCredentials : undefined)
+        : finalizeUpdatedCredentials(newCredentials, currentCredentialsWithoutStaleModelMappings())
+      if (finalized) {
+        updatePayload.credentials = finalized
+      } else {
+        delete updatePayload.credentials
+      }
     }
 
-    // OpenAI/Grok OAuth: persist model mapping to credentials
+    // OpenAI/Grok OAuth: persist model mapping to credentials only when edited
     if ((props.account.platform === 'openai' || props.account.platform === 'grok') && props.account.type === 'oauth') {
       const currentCredentials = isSparkShadow.value
         ? {}
-        : (updatePayload.credentials as Record<string, unknown>) ||
-          ((props.account.credentials as Record<string, unknown>) || {})
+        : (updatePayload.credentials as Record<string, unknown>) || currentCredentialsWithoutStaleModelMappings()
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
-      if (props.account.platform === 'openai') {
-        applyOpenAIModelMappingCredentials(newCredentials)
-      } else {
-        const modelMapping = buildModelRestrictionMapping()
-        if (modelMapping) {
-          newCredentials.model_mapping = modelMapping
-        } else {
-          delete newCredentials.model_mapping
-        }
-      }
+      applyEditableModelMappingCredentials(newCredentials, {
+        includeCompact: props.account.platform === 'openai',
+        respectOpenAIPassthrough: props.account.platform === 'openai'
+      })
 
-      updatePayload.credentials = newCredentials
+      const finalized = isSparkShadow.value
+        ? (Object.keys(newCredentials).length > 0 ? newCredentials : undefined)
+        : finalizeUpdatedCredentials(newCredentials, currentCredentialsWithoutStaleModelMappings())
+      if (finalized) {
+        updatePayload.credentials = finalized
+      } else {
+        delete updatePayload.credentials
+      }
     }
 
     // Grok OAuth: 自定义上游地址 + 请求头覆写。base_url 仅改写转发端点，
     // OAuth 授权与令牌刷新链路不读取该值；关闭开关即恢复默认官方网关。
     if (props.account.platform === 'grok' && props.account.type === 'oauth') {
       const currentCredentials =
-        (updatePayload.credentials as Record<string, unknown>) ||
-        ((props.account.credentials as Record<string, unknown>) || {})
+        (updatePayload.credentials as Record<string, unknown>) || currentCredentialsWithoutStaleModelMappings()
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
 
       if (grokOAuthCustomBaseUrlEnabled.value) {
@@ -6048,7 +6091,12 @@ const handleSubmit = async () => {
       }
       applyHeaderOverride(newCredentials, headerOverrideEnabled.value, headerOverrideRows.value, 'edit')
 
-      updatePayload.credentials = newCredentials
+      const finalized = finalizeUpdatedCredentials(newCredentials, currentCredentialsWithoutStaleModelMappings())
+      if (finalized) {
+        updatePayload.credentials = finalized
+      } else {
+        delete updatePayload.credentials
+      }
 
       const newExtra: Record<string, unknown> = {
         ...((props.account.extra as Record<string, unknown>) || {})
@@ -6063,36 +6111,33 @@ const handleSubmit = async () => {
     // 仅 OAuth 非影子账号：
     // 影子账号凭据由母账号管理(且后端会 sanitize),setup-token 无订阅调度语义。
     if (props.account.platform === 'openai' && props.account.type === 'oauth' && !isSparkShadow.value) {
-      const currentCredentials = (updatePayload.credentials as Record<string, unknown>) ||
-        ((props.account.credentials as Record<string, unknown>) || {})
-      updatePayload.credentials = applyPlanType({ ...currentCredentials }, editPlanType.value)
+      const currentCredentials = (updatePayload.credentials as Record<string, unknown>) || currentCredentialsWithoutStaleModelMappings()
+      const withPlanType = applyPlanType({ ...currentCredentials }, editPlanType.value)
+      const finalized = finalizeUpdatedCredentials(withPlanType, currentCredentialsWithoutStaleModelMappings())
+      if (finalized) {
+        updatePayload.credentials = finalized
+      } else {
+        delete updatePayload.credentials
+      }
     }
 
-    // Antigravity: persist model mapping to credentials (applies to all antigravity types)
+    // Antigravity: persist model mapping to credentials only when edited (applies to all antigravity types)
     // Antigravity 只支持映射模式
     if (props.account.platform === 'antigravity') {
-      const currentCredentials = (updatePayload.credentials as Record<string, unknown>) ||
-        ((props.account.credentials as Record<string, unknown>) || {})
+      const currentCredentials = (updatePayload.credentials as Record<string, unknown>) || currentCredentialsWithoutStaleModelMappings()
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
       if (props.account.type === 'oauth') {
         applyAntigravityProjectID(newCredentials, antigravityProjectId.value, 'edit')
       }
 
-      // 移除旧字段
-      delete newCredentials.model_whitelist
-      delete newCredentials.model_mapping
+      applyEditableModelMappingCredentials(newCredentials, { antigravity: true })
 
-      // 只使用映射模式
-      const antigravityModelMapping = buildModelMappingObject(
-        'mapping',
-        [],
-        antigravityModelMappings.value
-      )
-      if (antigravityModelMapping) {
-        newCredentials.model_mapping = antigravityModelMapping
+      const finalized = finalizeUpdatedCredentials(newCredentials, currentCredentialsWithoutStaleModelMappings())
+      if (finalized) {
+        updatePayload.credentials = finalized
+      } else {
+        delete updatePayload.credentials
       }
-
-      updatePayload.credentials = newCredentials
     }
 
     // For antigravity accounts, handle mixed_scheduling and allow_overages in extra

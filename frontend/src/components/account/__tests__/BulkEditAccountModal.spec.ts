@@ -1058,4 +1058,54 @@ describe('BulkEditAccountModal', () => {
       }
     })
   })
+
+  it('未勾选模型限制时批量更新优先级、分组与无关凭据开关不得包含或触碰 model_mapping', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-priority').setValue('5')
+    await wrapper.get('#bulk-edit-intercept-warmup-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-intercept-warmup-body button').trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    const [, payload] = (adminAPI.accounts.bulkUpdate as ReturnType<typeof vi.fn>).mock.calls[0]
+    expect(payload.priority).toBe(5)
+    expect(payload.credentials).toEqual({
+      intercept_warmup_requests: true
+    })
+    expect(payload.credentials).not.toHaveProperty('model_mapping')
+  })
+
+  it('勾选模型限制并选中 7 个 gpt-image-* 模型时应原样提交精确映射', async () => {
+    const gptImageModels = [
+      'gpt-image-1',
+      'gpt-image-1.5',
+      'gpt-image-2',
+      'gpt-image-2.5-flare',
+      'gpt-image-2.5-sunburst',
+      'gpt-image-2.6-flare',
+      'gpt-image-2.6-sunburst'
+    ]
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    const selector = wrapper.findComponent({ name: 'ModelWhitelistSelector' })
+    selector.vm.$emit('update:modelValue', gptImageModels)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      credentials: {
+        model_mapping: Object.fromEntries(gptImageModels.map((model) => [model, model]))
+      }
+    })
+  })
 })
