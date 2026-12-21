@@ -118,6 +118,12 @@ func (p codexWirePolicy) identityNamespace(account *Account) string {
 	if namespace != "" || p != forkHTTPWire || !usesOpenAICodexHTTPIdentity(account) {
 		return namespace
 	}
+	// Agent Identity has no bearer token; its runtime survives task recovery.
+	if account.IsOpenAIAgentIdentity() {
+		if runtimeID := strings.TrimSpace(account.GetCredential("agent_runtime_id")); runtimeID != "" {
+			return "agent-runtime:" + runtimeID
+		}
+	}
 	if token := strings.TrimSpace(account.GetCredential("access_token")); token != "" {
 		sum := sha256.Sum256([]byte("openai-http-access-token:" + token))
 		return fmt.Sprintf("access-token:%x", sum[:16])

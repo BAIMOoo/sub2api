@@ -132,7 +132,9 @@ func TestCodexAccountIdentity_SuffixRestrictedToValidWindowCount(t *testing.T) {
 			require.Regexp(t, `^[0-9a-f-]{36}$`, metadata["session_id"])
 			require.Regexp(t, `^[0-9a-f-]{36}(:[0-9]{1,10})?$`, metadata["window_id"])
 			if suffix == "0" || suffix == "12" {
-				require.True(t, strings.HasSuffix(metadata["window_id"].(string), ":"+suffix))
+				window, ok := metadata["window_id"].(string)
+				require.True(t, ok)
+				require.True(t, strings.HasSuffix(window, ":"+suffix))
 			}
 		})
 	}
@@ -214,7 +216,8 @@ func TestCodexHTTPSessionSanitizesInvalidWindowSuffix(t *testing.T) {
 		metadata := map[string]any{"x-codex-window-id": "seed:" + suffix}
 		request := map[string]any{"prompt_cache_key": "session", "client_metadata": metadata}
 		require.NoError(t, ensureCodexHTTPSession(nil, directImagesTestAccount(), request))
-		window := metadata["x-codex-window-id"].(string)
+		window, ok := metadata["x-codex-window-id"].(string)
+		require.True(t, ok)
 		require.Regexp(t, `^[0-9a-f-]{36}:[0-9]{1,10}$`, window)
 		if suffix == "0" || suffix == "12" {
 			require.True(t, strings.HasSuffix(window, ":"+suffix))
@@ -228,12 +231,15 @@ func TestCodexHTTPSessionSanitizesInvalidWindowSuffix(t *testing.T) {
 	} {
 		request := map[string]any{"prompt_cache_key": "session", "client_metadata": metadata}
 		require.NoError(t, ensureCodexHTTPSession(nil, directImagesTestAccount(), request))
-		window := metadata["x-codex-window-id"].(string)
+		window, ok := metadata["x-codex-window-id"].(string)
+		require.True(t, ok)
 		require.True(t, strings.HasSuffix(window, ":12"))
 		if original, ok := metadata["window_id"]; ok {
 			require.Equal(t, window, original)
 		}
-		require.Equal(t, window, gjson.Get(metadata["x-codex-turn-metadata"].(string), "window_id").String())
+		turn, ok := metadata["x-codex-turn-metadata"].(string)
+		require.True(t, ok)
+		require.Equal(t, window, gjson.Get(turn, "window_id").String())
 	}
 }
 
@@ -575,4 +581,23 @@ func TestCodexForkKeepsParentPromptCacheKeyUpstream(t *testing.T) {
 				"a caller-chosen key keeps its own namespace")
 		})
 	}
+}
+
+func TestCodexHTTPAgentRuntimeIdentityIsolation(t *testing.T) {
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": "runtime-one", "task_id": "old",
+	}}
+	identity := func(seed string) string {
+		headers := http.Header{}
+		applyCodexSessionIdentityHeaders(headers, seed)
+		applyCodexAccountIdentityHeaders(headers, account, 42)
+		return headers.Get("session-id")
+	}
+	first := identity("session-one")
+	require.Regexp(t, `^[0-9a-f-]{36}$`, first)
+	account.Credentials["task_id"] = "new"
+	require.Equal(t, first, identity("session-one"))
+	require.NotEqual(t, first, identity("session-two"))
+	account.Credentials["agent_runtime_id"] = "runtime-two"
+	require.NotEqual(t, first, identity("session-one"))
 }
