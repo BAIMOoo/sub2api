@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,6 +41,51 @@ func TestEnsureForwardErrorResponseSkipsCommittedPolicyDeniedResponse(t *testing
 	require.NotContains(t, recorder.Body.String(), "event: response.failed")
 	var decoded map[string]any
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &decoded))
+}
+
+func TestEnsureForwardErrorResponseSkipsCommittedCodexCompatibility400(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "ingress", body: `{"model":"gpt-5.5","commands":"unsupported"}`},
+		{name: "image-only", body: `{"model":"gpt-image-2.6-flare","input":"draw"}`},
+		{name: "unverified forced image", body: `{"model":"gpt-6.2-sol","input":"draw","tools":[{"type":"image_generation"}],"tool_choice":{"type":"image_generation"}}`},
+	} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(tc.name+"/passthrough="+strconv.FormatBool(passthrough), func(t *testing.T) {
+				upstream := &openAIResponsesFailoverCancelUpstream{}
+				h := newOpenAIImagesSizeRoutingTestHandler(t, nil, upstream)
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+				c.Set("api_key", &service.APIKey{Group: &service.Group{AllowImageGeneration: true}})
+				service.SetOpenAIClientTransport(c, service.OpenAIClientTransportHTTP)
+				account := &service.Account{
+					ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+					Credentials: map[string]any{"access_token": "test-token", "chatgpt_account_id": "test-account"},
+					Extra:       map[string]any{"openai_oauth_passthrough": passthrough},
+				}
+				account.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{Models: map[string]service.UpstreamModelMetadata{
+					"gpt-6.2-sol": {ID: "gpt-6.2-sol", CodexToolCapabilities: map[string]json.RawMessage{"use_responses_lite": json.RawMessage(`true`)}},
+				}})
+				_, err := h.gatewayService.Forward(c.Request.Context(), c, account, []byte(tc.body))
+				require.Error(t, err)
+				require.Empty(t, upstream.calls())
+				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+				before := recorder.Body.String()
+				require.True(t, json.Valid(recorder.Body.Bytes()), before)
+				wroteFallback := h.ensureForwardErrorResponse(c, false)
+				assert.False(t, wroteFallback)
+				assert.True(t, service.IsResponseCommitted(c))
+				assert.Equal(t, before, recorder.Body.String())
+				assert.NotContains(t, recorder.Body.String(), "event: response.failed")
+				assert.True(t, json.Valid(recorder.Body.Bytes()))
+				assert.Empty(t, service.GetOpsStreamErrors(c))
+			})
+		}
+	}
 }
 
 func TestOpenAIWSReasoningEffortPolicyForCompositePoolAccount(t *testing.T) {

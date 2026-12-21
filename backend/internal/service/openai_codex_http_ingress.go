@@ -475,6 +475,7 @@ func writeCodexHTTPCompatibilityErrorWithDefaultParam(c *gin.Context, err error,
 		"message": err.Error(),
 		"param":   param,
 	}})
+	MarkResponseCommitted(c)
 }
 
 func validateCodexHTTPIngressContent(body []byte) error {

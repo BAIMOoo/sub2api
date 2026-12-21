@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,220 @@ import (
 type codexAccountIdentityRepoStub struct {
 	AccountRepository
 	account *Account
+}
+
+func TestCodexHTTPClientWindowLegacyBuilders(t *testing.T) {
+	account := directImagesTestAccount()
+	body := []byte(`{"model":"gpt-5.2","input":"private prompt"}`)
+	for _, tc := range []struct {
+		name, window string
+		invalid      bool
+	}{
+		{"numeric", "1", false},
+		{"opaque", "client-window", false},
+		{"uuid", "018f2222-2222-7222-8222-222222222222", false},
+		{"spaced", " client-window ", false},
+		{"max_suffix", "session:4294967295", false},
+		{"empty", "", false},
+		{"whitespace", "  ", false},
+		{"whitespace_tab", " \t", false},
+		{"bad_suffix", "session:bad", true},
+		{"overflow", "session:4294967296", true},
+		{"missing_base", ":1", true},
+		{"missing_suffix", "session:", true},
+		{"control", "private\nwindow", true},
+		{"embedded_tab", "private\twindow", true},
+		{"unicode_control", "private\u0080window", true},
+		{"oversize", strings.Repeat("x", 4097), true},
+	} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/passthrough=%t", tc.name, passthrough), func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				c.Request.Header.Set("X-Codex-Window-Id", tc.window)
+				upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
+				svc := newOpenAIImagesTestService(upstream)
+				var req *http.Request
+				var err error
+				if passthrough {
+					req, err = svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "token")
+				} else {
+					req, err = svc.buildUpstreamRequest(context.Background(), c, account, body, "token", false, "", false)
+				}
+				if tc.invalid {
+					var headerErr *OpenAIOutboundHeaderError
+					require.ErrorAs(t, err, &headerErr)
+					require.NotContains(t, err.Error(), tc.window)
+					require.Empty(t, upstream.requests)
+					return
+				}
+				require.NoError(t, err)
+				if strings.TrimSpace(tc.window) == "" {
+					require.NotContains(t, req.Header, "X-Codex-Window-Id")
+				} else {
+					base, suffix, ok := codexHTTPWindowParts(tc.window)
+					if !ok {
+						base, suffix = strings.TrimSpace(tc.window), "0"
+					}
+					require.Equal(t, scopeCodexAccountIdentityValue(account, 0, "session", base)+":"+suffix, req.Header.Get("X-Codex-Window-Id"))
+				}
+				_, err = svc.doOpenAIUpstream(req, "", account)
+				require.NoError(t, err)
+				require.Len(t, upstream.requests, 1)
+			})
+		}
+	}
+}
+
+func TestOpenAIOutboundHeaderErrorTransportDoesNotMarkUpstream502(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		error func(*gin.Context) error
+	}{
+		{"client", func(c *gin.Context) error { return validateCodexHTTPClientWindow(c) }},
+		{"internal", func(*gin.Context) error { return &OpenAIOutboundHeaderError{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Request.Header.Set("X-Codex-Window-Id", "session:bad")
+			err := tc.error(c)
+			require.Error(t, err)
+			result := (&OpenAIGatewayService{}).handleOpenAIUpstreamTransportError(context.Background(), c, directImagesTestAccount(), err, false)
+			require.Same(t, err, result)
+			_, marked := c.Get(OpsUpstreamStatusCodeKey)
+			require.False(t, marked, "local header errors must not be recorded as an upstream 502")
+		})
+	}
+}
+
+func TestCodexAccountIdentity_SuffixRestrictedToValidWindowCount(t *testing.T) {
+	account := directImagesTestAccount()
+	for _, suffix := range []string{"0", "12", "bad\nval", strings.Repeat("9", 100)} {
+		t.Run(fmt.Sprintf("window_%q", suffix), func(t *testing.T) {
+			headers := http.Header{}
+			for _, name := range []string{"Session-Id", "Thread-Id", "X-Client-Request-Id"} {
+				headers.Set(name, "seed:arbitrary\nsuffix")
+			}
+			headers.Set("X-Codex-Window-Id", "seed:"+suffix)
+			applyCodexAccountIdentityHeaders(headers, account, 42)
+			for _, name := range []string{"Session-Id", "Thread-Id", "X-Client-Request-Id"} {
+				require.Regexp(t, `^[0-9a-f-]{36}$`, headers.Get(name))
+			}
+			window := headers.Get("X-Codex-Window-Id")
+			require.NotContains(t, window, "bad")
+			require.Regexp(t, `^[0-9a-f-]{36}(:[0-9]{1,10})?$`, window)
+			if suffix == "0" || suffix == "12" {
+				require.True(t, strings.HasSuffix(window, ":"+suffix))
+			}
+			metadata := map[string]any{"session_id": "seed:arbitrary\nsuffix", "window_id": "seed:" + suffix}
+			require.True(t, forkHTTPWire.scopeFields(metadata, account, 42))
+			require.Regexp(t, `^[0-9a-f-]{36}$`, metadata["session_id"])
+			require.Regexp(t, `^[0-9a-f-]{36}(:[0-9]{1,10})?$`, metadata["window_id"])
+			if suffix == "0" || suffix == "12" {
+				require.True(t, strings.HasSuffix(metadata["window_id"].(string), ":"+suffix))
+			}
+		})
+	}
+}
+
+func TestOpenAIOutboundHeadersRejectedBeforeDispatch(t *testing.T) {
+	for _, value := range []string{"sensitive\nvalue", strings.Repeat("x", 70<<10)} {
+		req, err := http.NewRequest(http.MethodPost, "https://example.com", nil)
+		require.NoError(t, err)
+		req.Header.Set("User-Agent", value)
+		upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
+		svc := newOpenAIImagesTestService(upstream)
+		_, err = svc.doOpenAIUpstream(req, "", directImagesTestAccount())
+		var localErr *OpenAIOutboundHeaderError
+		require.ErrorAs(t, err, &localErr)
+		require.NotContains(t, err.Error(), "sensitive")
+		require.Empty(t, upstream.requests)
+	}
+	for _, header := range []string{"Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id"} {
+		req, err := http.NewRequest(http.MethodPost, "https://example.com", nil)
+		require.NoError(t, err)
+		req.Header.Set(header, "valid-http-but-unsafe:private-prompt")
+		upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
+		svc := newOpenAIImagesTestService(upstream)
+		_, err = svc.doOpenAIUpstream(req, "", directImagesTestAccount())
+		var localErr *OpenAIOutboundHeaderError
+		require.ErrorAs(t, err, &localErr)
+		var configErr *CodexHTTPTransportConfigError
+		require.ErrorAs(t, err, &configErr)
+		require.NotContains(t, err.Error(), "private-prompt")
+		require.Empty(t, upstream.requests)
+	}
+	reqWithTab, err := http.NewRequest(http.MethodPost, "https://example.com", nil)
+	require.NoError(t, err)
+	reqWithTab.Header.Set("X-Codex-Window-Id", "018f2222-2222-7222-8222-222222222222:0\t")
+	require.Error(t, validateOpenAIOutboundHeaders(reqWithTab, directImagesTestAccount()))
+}
+
+func TestCodexHTTPIdentity_AccessTokenFallbackPreservesIsolation(t *testing.T) {
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "token-one"}}
+	other := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "token-two"}}
+	require.Empty(t, codexAccountIdentityNamespace(account))
+	seed := "client:private\nsuffix"
+	first := scopeCodexAccountIdentityValue(account, 42, "session", seed)
+	require.Regexp(t, `^[0-9a-f-]{36}$`, first)
+	require.Equal(t, first, scopeCodexAccountIdentityValue(account, 42, "session", seed))
+	require.NotEqual(t, first, scopeCodexAccountIdentityValue(account, 43, "session", seed))
+	require.NotEqual(t, first, scopeCodexAccountIdentityValue(other, 42, "session", seed))
+	require.Equal(t, seed, upstreamWSWire.scopeID(account, 42, "session", seed))
+}
+
+func TestCodexHTTPIdentity_AccessTokenOnlyFixedHTTP(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.5","prompt_cache_key":"client-session","client_metadata":{"session_id":"client-session","window_id":"client-session:12"},"input":[{"role":"user","content":"keep"}]}`)
+	forward := func(token string, keyID int64) string {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		c.Request.Header.Set("Session-Id", "client-session")
+		c.Set("api_key", &APIKey{ID: keyID})
+		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": token}}
+		upstream := captureCodexHTTPForward(t, c, account, body, &config.Config{})
+		session := upstream.lastReq.Header.Get("Session-Id")
+		require.Regexp(t, `^[0-9a-f-]{36}$`, session)
+		require.Equal(t, session, upstream.lastReq.Header.Get("Thread-Id"))
+		require.Equal(t, session, upstream.lastReq.Header.Get("X-Client-Request-Id"))
+		require.Equal(t, session+":12", upstream.lastReq.Header.Get("X-Codex-Window-Id"))
+		require.Equal(t, session, gjson.GetBytes(upstream.lastBody, "prompt_cache_key").String())
+		require.Equal(t, session+":12", gjson.GetBytes(upstream.lastBody, "client_metadata.window_id").String())
+		return session
+	}
+	first := forward("token-one", 42)
+	require.Equal(t, first, forward("token-one", 42))
+	require.NotEqual(t, first, forward("token-two", 42))
+	require.NotEqual(t, first, forward("token-one", 43))
+}
+
+func TestCodexHTTPSessionSanitizesInvalidWindowSuffix(t *testing.T) {
+	for _, suffix := range []string{"0", "12", "bad\nval", strings.Repeat("9", 100)} {
+		metadata := map[string]any{"x-codex-window-id": "seed:" + suffix}
+		request := map[string]any{"prompt_cache_key": "session", "client_metadata": metadata}
+		require.NoError(t, ensureCodexHTTPSession(nil, directImagesTestAccount(), request))
+		window := metadata["x-codex-window-id"].(string)
+		require.Regexp(t, `^[0-9a-f-]{36}:[0-9]{1,10}$`, window)
+		if suffix == "0" || suffix == "12" {
+			require.True(t, strings.HasSuffix(window, ":"+suffix))
+		} else {
+			require.True(t, strings.HasSuffix(window, ":0"))
+		}
+	}
+	for _, metadata := range []map[string]any{
+		{"window_id": "seed:12"},
+		{"x-codex-turn-metadata": `{"window_id":"seed:12"}`},
+	} {
+		request := map[string]any{"prompt_cache_key": "session", "client_metadata": metadata}
+		require.NoError(t, ensureCodexHTTPSession(nil, directImagesTestAccount(), request))
+		window := metadata["x-codex-window-id"].(string)
+		require.True(t, strings.HasSuffix(window, ":12"))
+		if original, ok := metadata["window_id"]; ok {
+			require.Equal(t, window, original)
+		}
+		require.Equal(t, window, gjson.Get(metadata["x-codex-turn-metadata"].(string), "window_id").String())
+	}
 }
 
 func (s *codexAccountIdentityRepoStub) GetByID(_ context.Context, _ int64) (*Account, error) {

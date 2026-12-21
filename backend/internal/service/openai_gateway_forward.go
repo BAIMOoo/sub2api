@@ -597,7 +597,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Set /responses image_generation tool_choice=auto for Codex client")
 		}
-		if normalizeOpenAIResponsesImageGenerationTools(decoded) {
+		if httpPolicy.usesFixedExecContract() && isOpenAIImageGenerationModel(firstNonEmptyString(decoded["model"])) {
+			if err := validateCodexHTTPImageOnlyBridge(decoded); err != nil {
+				setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+				writeCodexHTTPCompatibilityErrorWithDefaultParam(c, err, "model")
+				return nil, err
+			}
+		}
+		if (!httpPolicy.usesFixedExecContract() || !preserveCodexHTTPForcedImageTools(decoded)) && normalizeOpenAIResponsesImageGenerationTools(decoded) {
 			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool payload")
 		}
@@ -1627,6 +1634,11 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
+	if usesOpenAICodexHTTPIdentity(account) {
+		if err := validateCodexHTTPClientWindow(c); err != nil {
+			return nil, err
+		}
+	}
 	// Determine target URL based on account type
 	var targetURL string
 	switch account.Type {

@@ -217,6 +217,11 @@ func TestCodexHTTPRejectsUnrepresentableAdditionalToolsCarrier(t *testing.T) {
 			wantErr: "fields that cannot be preserved",
 		},
 		{
+			name:    "unsupported carrier role",
+			body:    `{"model":"gpt-5.5","input":[{"type":"additional_tools","role":"user","tools":[]}]}`,
+			wantErr: "carrier role cannot be preserved",
+		},
+		{
 			name:    "referenced carrier id",
 			body:    `{"model":"gpt-5.5","input":[{"type":"additional_tools","id":"at_keep","role":"developer","tools":[]},{"type":"item_reference","id":"at_keep"}]}`,
 			wantErr: "additional_tools carrier id cannot be preserved in Standard layout",
