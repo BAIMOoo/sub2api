@@ -1,11 +1,53 @@
 package service
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestImageGenerationIntent_AdditionalToolsCarrier(t *testing.T) {
+	for _, tt := range []struct {
+		name, body, model, size, tier string
+		intent                        bool
+	}{
+		{
+			name:  "native carrier",
+			body:  `{"model":"gpt-6.3-astra","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"image_generation","model":"gpt-image-1","size":"1536x1024"}]}],"tool_choice":"auto"}`,
+			model: "gpt-image-1", size: "1536x1024", tier: "2K", intent: true,
+		},
+		{
+			name:  "top level takes precedence",
+			body:  `{"model":"gpt-6.3-astra","tools":[{"type":"image_generation","model":"gpt-image-2","size":"1024x1024"}],"input":[{"type":"additional_tools","tools":[{"type":"image_generation","model":"gpt-image-1","size":"1536x1024"}]}]}`,
+			model: "gpt-image-2", size: "1024x1024", tier: "1K", intent: true,
+		},
+		{
+			name:  "function name is not a native tool",
+			body:  `{"model":"gpt-6.3-astra","input":[{"type":"additional_tools","tools":[{"type":"function","name":"image_generation","model":"gpt-image-1","size":"1536x1024"}]}]}`,
+			model: "gpt-6.3-astra", tier: "2K",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.body)
+			var request map[string]any
+			require.NoError(t, json.Unmarshal(body, &request))
+			mapConfig, err := resolveOpenAIResponsesImageBillingConfigDetailed(request, "fallback")
+			require.NoError(t, err)
+			rawConfig, err := resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body, "fallback")
+			require.NoError(t, err)
+			require.Equal(t, mapConfig, rawConfig)
+			require.Equal(t, tt.model, rawConfig.Model)
+			require.Equal(t, tt.size, rawConfig.InputSize)
+			require.Equal(t, tt.tier, rawConfig.SizeTier)
+			require.Equal(t, tt.size, OpenAIResponsesImageRequestSize(body))
+			require.Equal(t, tt.intent, IsImageGenerationIntent(openAIResponsesEndpoint, "", body))
+			require.Equal(t, tt.intent, IsImageGenerationIntentMap(openAIResponsesEndpoint, "", request))
+			require.Equal(t, tt.intent, IsExplicitImageGenerationIntent(openAIResponsesEndpoint, "", body))
+		})
+	}
+}
 
 func TestIsImageGenerationIntent(t *testing.T) {
 	tests := []struct {

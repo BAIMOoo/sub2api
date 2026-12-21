@@ -89,7 +89,7 @@ func IsExplicitImageGenerationIntent(endpoint string, requestedModel string, bod
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
 	}
-	var modelSeen, toolsSeen, toolChoiceSeen bool
+	var modelSeen, toolsSeen, inputSeen, toolChoiceSeen bool
 	imageIntent := false
 	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
@@ -103,13 +103,18 @@ func IsExplicitImageGenerationIntent(endpoint string, requestedModel string, bod
 				toolsSeen = true
 				imageIntent = openAIJSONToolsContainNativeImageGeneration(value)
 			}
+		case "input":
+			if !inputSeen {
+				inputSeen = true
+				imageIntent = openAIJSONInputContainsNativeImageGeneration(value)
+			}
 		case "tool_choice":
 			if !toolChoiceSeen {
 				toolChoiceSeen = true
 				imageIntent = openAIJSONToolChoiceSelectsExplicitImageGeneration(value)
 			}
 		}
-		return !imageIntent && (!modelSeen || !toolsSeen || !toolChoiceSeen)
+		return !imageIntent && (!modelSeen || !toolsSeen || !inputSeen || !toolChoiceSeen)
 	})
 	return imageIntent
 }
@@ -271,6 +276,63 @@ func openAIJSONInputContainsImageGenTool(input gjson.Result) bool {
 	return found
 }
 
+func openAIJSONInputContainsNativeImageGeneration(input gjson.Result) bool {
+	return findOpenAIJSONAdditionalImageGenerationTool(input).Exists()
+}
+
+// Top-level tools take precedence, matching the existing billing behavior.
+// Only native tools count: a function merely named image_generation is not one.
+func findOpenAIMapImageGenerationTool(tools any) map[string]any {
+	items, _ := tools.([]any)
+	for _, item := range items {
+		tool, _ := item.(map[string]any)
+		if isOpenAIImageGenerationType(firstNonEmptyString(tool["type"])) {
+			return tool
+		}
+	}
+	return nil
+}
+
+func findOpenAIMapAdditionalImageGenerationTool(rawInput any) map[string]any {
+	input, _ := rawInput.([]any)
+	for _, rawItem := range input {
+		item, _ := rawItem.(map[string]any)
+		if strings.TrimSpace(firstNonEmptyString(item["type"])) == openAIAdditionalToolsItemType {
+			if tool := findOpenAIMapImageGenerationTool(item["tools"]); tool != nil {
+				return tool
+			}
+		}
+	}
+	return nil
+}
+
+func findOpenAIJSONImageGenerationTool(tools gjson.Result) gjson.Result {
+	var found gjson.Result
+	if tools.IsArray() {
+		tools.ForEach(func(_, item gjson.Result) bool {
+			if isOpenAIImageGenerationType(openAIJSONString(item.Get("type"))) {
+				found = item
+				return false
+			}
+			return true
+		})
+	}
+	return found
+}
+
+func findOpenAIJSONAdditionalImageGenerationTool(input gjson.Result) gjson.Result {
+	var found gjson.Result
+	if input.IsArray() {
+		input.ForEach(func(_, item gjson.Result) bool {
+			if openAIJSONString(item.Get("type")) == openAIAdditionalToolsItemType {
+				found = findOpenAIJSONImageGenerationTool(item.Get("tools"))
+			}
+			return !found.Exists()
+		})
+	}
+	return found
+}
+
 func openAIRequestBodyHasImageGenerationDeclaration(body []byte) bool {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
@@ -429,16 +491,14 @@ func resolveOpenAIResponsesImageBillingConfigDetailed(reqBody map[string]any, fa
 	imageSize := ""
 	hasImageTool := false
 	if reqBody != nil {
-		rawTools, _ := reqBody["tools"].([]any)
-		for _, rawTool := range rawTools {
-			toolMap, ok := rawTool.(map[string]any)
-			if !ok || strings.TrimSpace(firstNonEmptyString(toolMap["type"])) != "image_generation" {
-				continue
-			}
+		toolMap := findOpenAIMapImageGenerationTool(reqBody["tools"])
+		if toolMap == nil {
+			toolMap = findOpenAIMapAdditionalImageGenerationTool(reqBody["input"])
+		}
+		if toolMap != nil {
 			hasImageTool = true
 			imageModel = strings.TrimSpace(firstNonEmptyString(toolMap["model"]))
 			imageSize = strings.TrimSpace(firstNonEmptyString(toolMap["size"]))
-			break
 		}
 		if imageSize == "" {
 			imageSize = strings.TrimSpace(firstNonEmptyString(reqBody["size"]))
@@ -477,17 +537,14 @@ func resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body []byte, fallb
 	imageSize := ""
 	hasImageTool := false
 	if len(body) > 0 && gjson.ValidBytes(body) {
-		tools := gjson.GetBytes(body, "tools")
-		if tools.IsArray() {
-			tools.ForEach(func(_, item gjson.Result) bool {
-				if openAIJSONString(item.Get("type")) != "image_generation" {
-					return true
-				}
-				hasImageTool = true
-				imageModel = openAIJSONString(item.Get("model"))
-				imageSize = openAIJSONString(item.Get("size"))
-				return false
-			})
+		tool := findOpenAIJSONImageGenerationTool(gjson.GetBytes(body, "tools"))
+		if !tool.Exists() {
+			tool = findOpenAIJSONAdditionalImageGenerationTool(gjson.GetBytes(body, "input"))
+		}
+		if tool.Exists() {
+			hasImageTool = true
+			imageModel = openAIJSONString(tool.Get("model"))
+			imageSize = openAIJSONString(tool.Get("size"))
 		}
 		if imageSize == "" {
 			imageSize = openAIJSONString(gjson.GetBytes(body, "size"))

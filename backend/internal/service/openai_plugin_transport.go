@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codexprobe"
+	"github.com/google/uuid"
 )
 
 func checkAlignmentProbeAccount(ctx context.Context, account *Account) error {
@@ -27,6 +28,59 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 
 type openAIWSHTTPBridgeUpstreamKey struct{}
 
+// OpenAIOutboundHeaderError is a local rejection before any upstream dispatch.
+// Its message deliberately contains neither header names nor header values.
+type OpenAIOutboundHeaderError struct {
+	reason string
+}
+
+func (e *OpenAIOutboundHeaderError) Error() string {
+	if e != nil && e.reason != "" {
+		return e.reason
+	}
+	return "invalid or unsafe outbound HTTP headers"
+}
+
+// All forwarding modes already treat this configuration error as local rather
+// than a transport failure eligible for account failover or cooldown.
+func (*OpenAIOutboundHeaderError) Unwrap() error {
+	return &CodexHTTPTransportConfigError{reason: "invalid or unsafe outbound HTTP headers"}
+}
+
+func usesOpenAICodexHTTPIdentity(account *Account) bool {
+	return account != nil && (account.IsOpenAIOAuthLike() || (account.Platform == "" && account.Type == AccountTypeOAuth))
+}
+
+func validateOpenAIOutboundHeaders(request *http.Request, account *Account) error {
+	if request == nil || request.URL == nil {
+		return &OpenAIOutboundHeaderError{}
+	}
+	if err := ValidateCodexHTTPHeaderBlock(request); err != nil {
+		return &OpenAIOutboundHeaderError{reason: err.Error()}
+	}
+	if !usesOpenAICodexHTTPIdentity(account) || IsOpenAIWSHTTPBridgeUpstream(request.Context()) {
+		return nil
+	}
+	for _, name := range []string{"session-id", "thread-id", "x-client-request-id", "x-codex-window-id"} {
+		for _, value := range request.Header.Values(name) {
+			id := value
+			if name == "x-codex-window-id" {
+				var suffix string
+				var ok bool
+				id, suffix, ok = codexHTTPWindowParts(value)
+				if !ok || value != id+":"+suffix {
+					return &OpenAIOutboundHeaderError{}
+				}
+			}
+			parsed, err := uuid.Parse(id)
+			if err != nil || parsed.String() != id {
+				return &OpenAIOutboundHeaderError{}
+			}
+		}
+	}
+	return nil
+}
+
 // IsOpenAIWSHTTPBridgeUpstream identifies the bridge's last hop, independently of
 // the provider's HTTP profile. Only the bridge marks it, never a client header.
 func IsOpenAIWSHTTPBridgeUpstream(ctx context.Context) bool {
@@ -42,6 +96,9 @@ func (s *OpenAIGatewayService) doOpenAIWSHTTPBridgeUpstream(request *http.Reques
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if err := validateOpenAIOutboundHeaders(request, account); err != nil {
+		return nil, err
+	}
 	if p := codexprobe.FromContext(request.Context()); p != nil {
 		if err := checkAlignmentProbeAccount(request.Context(), account); err != nil {
 			return nil, err

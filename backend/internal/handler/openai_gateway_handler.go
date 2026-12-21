@@ -3929,8 +3929,9 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(
 }
 
 func (h *OpenAIGatewayHandler) writeCodexHTTPTransportConfigError(c *gin.Context, err error, streamStarted, anthropic bool) bool {
+	var clientErr *service.OpenAIClientWindowHeaderError
 	var configErr *service.CodexHTTPTransportConfigError
-	if !errors.As(err, &configErr) {
+	if !errors.As(err, &clientErr) && !errors.As(err, &configErr) {
 		return false
 	}
 	if failoverClientGone(c) {
@@ -3942,6 +3943,14 @@ func (h *OpenAIGatewayHandler) writeCodexHTTPTransportConfigError(c *gin.Context
 	if !streamStarted {
 		// A failed attempt can set an SSE content type without committing it.
 		c.Writer.Header().Del("Content-Type")
+	}
+	if clientErr != nil {
+		if anthropic {
+			h.anthropicStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", clientErr.Error(), streamStarted)
+		} else {
+			h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", clientErr.Error(), streamStarted)
+		}
+		return true
 	}
 	if anthropic {
 		h.anthropicStreamingAwareError(c, http.StatusBadGateway, "api_error", configErr.Error(), streamStarted)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -603,4 +604,388 @@ func TestAccountHandlerGetAvailableModels_TypeSafeOnlyReturnsJev(t *testing.T) {
 		require.Len(t, resp.Data, 1)
 		require.Equal(t, "jev-latest", resp.Data[0].ID)
 	}
+}
+
+type routedSyncUpstream struct {
+	registryPayload string
+	modelResponses  []*http.Response
+}
+
+func (u *routedSyncUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if strings.Contains(req.URL.Host, "models.dev") {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(u.registryPayload)),
+		}, nil
+	}
+	if len(u.modelResponses) == 0 {
+		return &http.Response{
+			StatusCode: http.StatusBadGateway,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"unexpected extra call"}`)),
+		}, nil
+	}
+	resp := u.modelResponses[0]
+	u.modelResponses = u.modelResponses[1:]
+	return resp, nil
+}
+
+func (u *routedSyncUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+type sharedStateAccountRepo struct {
+	service.AdminAccountRepository
+	mu       sync.Mutex
+	accounts map[int64]*service.Account
+}
+
+func newSharedStateAccountRepo(accs ...*service.Account) *sharedStateAccountRepo {
+	r := &sharedStateAccountRepo{
+		accounts: make(map[int64]*service.Account, len(accs)),
+	}
+	for _, acc := range accs {
+		r.accounts[acc.ID] = deepCloneHandlerAccount(acc)
+	}
+	return r
+}
+
+func deepCloneHandlerAccount(acc *service.Account) *service.Account {
+	if acc == nil {
+		return nil
+	}
+	raw, err := json.Marshal(acc)
+	if err != nil {
+		panic(err)
+	}
+	var out service.Account
+	if err := json.Unmarshal(raw, &out); err != nil {
+		panic(err)
+	}
+	return &out
+}
+
+func (r *sharedStateAccountRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	acc, ok := r.accounts[id]
+	if !ok {
+		return nil, service.ErrAccountNotFound
+	}
+	return deepCloneHandlerAccount(acc), nil
+}
+
+func (r *sharedStateAccountRepo) Update(ctx context.Context, account *service.Account) error {
+	return r.UpdateWithAccountBillingSettings(ctx, account, nil, nil, account.RateMultiplier)
+}
+
+func (r *sharedStateAccountRepo) UpdateWithAccountBillingSettings(
+	_ context.Context,
+	account *service.Account,
+	_ *bool,
+	_ *bool,
+	_ *float64,
+) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current, ok := r.accounts[account.ID]
+	if !ok {
+		return service.ErrAccountNotFound
+	}
+	next := deepCloneHandlerAccount(account)
+	if next.Extra == nil {
+		next.Extra = map[string]any{}
+	}
+	delete(next.Extra, service.UpstreamModelMetadataExtraKey)
+	if meta, exists := current.Extra[service.UpstreamModelMetadataExtraKey]; exists {
+		raw, err := json.Marshal(meta)
+		if err != nil {
+			return err
+		}
+		var clonedMeta any
+		if err := json.Unmarshal(raw, &clonedMeta); err != nil {
+			return err
+		}
+		next.Extra[service.UpstreamModelMetadataExtraKey] = clonedMeta
+	}
+	r.accounts[account.ID] = deepCloneHandlerAccount(next)
+	return nil
+}
+
+func (r *sharedStateAccountRepo) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current, ok := r.accounts[id]
+	if !ok {
+		return service.ErrAccountNotFound
+	}
+	if current.Extra == nil {
+		current.Extra = map[string]any{}
+	}
+	raw, err := json.Marshal(updates)
+	if err != nil {
+		return err
+	}
+	var cloned map[string]any
+	if err := json.Unmarshal(raw, &cloned); err != nil {
+		return err
+	}
+	for k, v := range cloned {
+		current.Extra[k] = v
+	}
+	return nil
+}
+
+func (r *sharedStateAccountRepo) ClearError(_ context.Context, _ int64) error     { return nil }
+func (r *sharedStateAccountRepo) ClearRateLimit(_ context.Context, _ int64) error { return nil }
+func (r *sharedStateAccountRepo) ClearAntigravityQuotaScopes(_ context.Context, _ int64) error {
+	return nil
+}
+func (r *sharedStateAccountRepo) ClearModelRateLimits(_ context.Context, _ int64) error { return nil }
+func (r *sharedStateAccountRepo) ClearTempUnschedulable(_ context.Context, _ int64) error {
+	return nil
+}
+func (r *sharedStateAccountRepo) ListShadowsByParent(_ context.Context, _ int64) ([]*service.Account, error) {
+	return nil, nil
+}
+
+func (r *sharedStateAccountRepo) snapshot(id int64) *service.Account {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return deepCloneHandlerAccount(r.accounts[id])
+}
+
+func TestAccountHandlerSyncUpstreamAndUpdatePreservesGPTImageMappings(t *testing.T) {
+	makeExpectedSevenMappings := func() map[string]any {
+		return map[string]any{
+			"gpt-5.4":                "gpt-5.4",
+			"img-custom":             "gpt-image-2",
+			"gpt-image-1":            "gpt-image-1",
+			"gpt-image-1.5":          "gpt-image-1.5",
+			"gpt-image-2":            "gpt-image-2",
+			"gpt-image-2.5-flare":    "gpt-image-2.5-flare",
+			"gpt-image-2.5-sunburst": "gpt-image-2.5-sunburst",
+			"gpt-image-2.6-flare":    "gpt-image-2.6-flare",
+			"gpt-image-2.6-sunburst": "gpt-image-2.6-sunburst",
+		}
+	}
+	initialCompact := map[string]any{"gpt-5.4": "gpt-5.4-openai-compact"}
+	initialMeta := map[string]any{
+		"source": "upstream",
+		"models": map[string]any{
+			"gpt-5.4": map[string]any{
+				"id":                     "gpt-5.4",
+				"display_name":           "GPT-5.4 Seed",
+				"context_window":         float64(200000),
+				"minimal_client_version": "0.177.0",
+				"codex_tool_capabilities": map[string]any{
+					"apply_patch_tool_type": "freeform",
+				},
+			},
+			"gpt-stale-dropped": map[string]any{
+				"id":             "gpt-stale-dropped",
+				"context_window": float64(64000),
+			},
+		},
+	}
+
+	assertExpectedMetadata := func(t *testing.T, acc *service.Account) {
+		t.Helper()
+		snap := acc.GetUpstreamModelMetadataSnapshot()
+		require.NotNil(t, snap)
+		require.NotContains(t, snap.Models, "gpt-stale-dropped")
+		gpt54, ok := snap.Models["gpt-5.4"]
+		require.True(t, ok, "gpt-5.4 metadata must remain intact")
+		require.Equal(t, int64(200000), gpt54.ContextWindow)
+		require.Equal(t, "0.177.0", gpt54.MinimalClientVersion)
+		require.Equal(t, json.RawMessage(`"freeform"`), gpt54.CodexToolCapabilities["apply_patch_tool_type"])
+
+		astra, ok := snap.Models["gpt-6-astra"]
+		require.True(t, ok, "gpt-6-astra metadata must remain intact")
+		require.Equal(t, int64(200000), astra.ContextWindow)
+		require.Equal(t, int64(32768), astra.MaxOutputTokens)
+		require.Equal(t, []string{"low", "medium", "high", "xhigh", "max"}, astra.SupportedReasoningLevels)
+	}
+
+	sharedRepo := newSharedStateAccountRepo(&service.Account{
+		ID:       77,
+		Name:     "openai-oauth",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Status:   service.StatusActive,
+		Credentials: map[string]any{
+			"access_token":          "tok-initial",
+			"refresh_token":         "rt-initial",
+			"plan_type":             "plus",
+			"model_mapping":         makeExpectedSevenMappings(),
+			"compact_model_mapping": map[string]any{"gpt-5.4": "gpt-5.4-openai-compact"},
+		},
+		Extra: map[string]any{
+			service.UpstreamModelMetadataExtraKey: initialMeta,
+		},
+	})
+
+	registryPayload := `{"openai":{"id":"openai","api":"https://chatgpt.com/backend-api/codex","models":{"gpt-6-astra":{"id":"gpt-6-astra","name":"GPT-6 Astra","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"modalities":{"input":["text"],"output":["text"]},"limit":{"context":200000,"output":32768}},"gpt-5.4":{"id":"gpt-5.4","name":"GPT-5.4","reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high"]}],"modalities":{"input":["text","image"],"output":["text"]},"limit":{"context":200000,"output":32768}}}}}`
+	upstream := &routedSyncUpstream{
+		registryPayload: registryPayload,
+		modelResponses: []*http.Response{
+			// 1. Text-only sync #1
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"}]}`))},
+			// 2. Repeated text-only sync #2 (idempotency)
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"}]}`))},
+			// 3. Partial metadata sync
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"},{"slug":"gpt-unlisted-text"}]}`))},
+			// 4. Empty catalog sync
+			{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"models":[]}`))},
+			// 5. Upstream 502 failure
+			{StatusCode: http.StatusBadGateway, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":"bad gateway"}`))},
+		},
+	}
+
+	realAdminSvc := service.NewAdminService(
+		nil, nil, nil, sharedRepo,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	realAccountTestSvc := service.NewAccountTestService(
+		sharedRepo,
+		nil, nil, nil, nil,
+		upstream,
+		&config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}},
+		nil,
+	)
+	handler := NewAccountHandler(realAdminSvc, nil, nil, nil, nil, nil, nil, nil, realAccountTestSvc, nil, nil, nil, nil, nil)
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/api/v1/admin/accounts/:id/models/sync-upstream", handler.SyncUpstreamModels)
+	router.GET("/api/v1/admin/accounts/:id", handler.GetByID)
+	router.PUT("/api/v1/admin/accounts/:id", handler.Update)
+
+	// 1 & 2. Text-only sync twice: mappings, plan_type, and existing server capabilities remain intact.
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/77/models/sync-upstream", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		stored := sharedRepo.snapshot(77)
+		require.Equal(t, "plus", stored.Credentials["plan_type"])
+		require.Equal(t, makeExpectedSevenMappings(), stored.Credentials["model_mapping"])
+		require.Equal(t, initialCompact, stored.Credentials["compact_model_mapping"])
+		assertExpectedMetadata(t, stored)
+	}
+
+	// 3. Partial metadata sync preserves mappings and existing valid metadata capabilities.
+	partialRec := httptest.NewRecorder()
+	router.ServeHTTP(partialRec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/77/models/sync-upstream", nil))
+	require.Equal(t, http.StatusOK, partialRec.Code)
+	storedAfterPartial := sharedRepo.snapshot(77)
+	require.Equal(t, makeExpectedSevenMappings(), storedAfterPartial.Credentials["model_mapping"])
+	assertExpectedMetadata(t, storedAfterPartial)
+
+	// 4 & 5. Empty catalog and upstream 502 failure preserve mappings and existing metadata.
+	emptyRec := httptest.NewRecorder()
+	router.ServeHTTP(emptyRec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/77/models/sync-upstream", nil))
+	require.NotEqual(t, http.StatusOK, emptyRec.Code)
+	failRec := httptest.NewRecorder()
+	router.ServeHTTP(failRec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/77/models/sync-upstream", nil))
+	require.NotEqual(t, http.StatusOK, failRec.Code)
+	storedAfterFailures := sharedRepo.snapshot(77)
+	require.Equal(t, "plus", storedAfterFailures.Credentials["plan_type"])
+	require.Equal(t, makeExpectedSevenMappings(), storedAfterFailures.Credentials["model_mapping"])
+	assertExpectedMetadata(t, storedAfterFailures)
+
+	// 6. Normal full-object PUT after sync (matching EditAccountModal payload with plan_type,
+	// 7 gpt-image-* mappings, non-identity alias, synced gpt-6-astra, compact mapping, and stale extra).
+	syncedMappings := makeExpectedSevenMappings()
+	syncedMappings["gpt-6-astra"] = "gpt-6-astra"
+	fullPutBody, err := json.Marshal(map[string]any{
+		"name": "synced-and-saved",
+		"credentials": map[string]any{
+			"plan_type":             "plus",
+			"model_mapping":         syncedMappings,
+			"compact_model_mapping": initialCompact,
+		},
+		"extra": map[string]any{
+			"openai_passthrough": false,
+			"upstream_model_metadata": map[string]any{
+				"source": "stale",
+				"models": map[string]any{},
+			},
+		},
+	})
+	require.NoError(t, err)
+	putFull := httptest.NewRecorder()
+	reqFull := httptest.NewRequest(http.MethodPut, "/api/v1/admin/accounts/77", strings.NewReader(string(fullPutBody)))
+	reqFull.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(putFull, reqFull)
+	require.Equal(t, http.StatusOK, putFull.Code)
+	storedAfterFullPut := sharedRepo.snapshot(77)
+	require.Equal(t, "synced-and-saved", storedAfterFullPut.Name)
+	require.Equal(t, "tok-initial", storedAfterFullPut.Credentials["access_token"])
+	require.Equal(t, "rt-initial", storedAfterFullPut.Credentials["refresh_token"])
+	require.Equal(t, "plus", storedAfterFullPut.Credentials["plan_type"])
+	require.Equal(t, syncedMappings, storedAfterFullPut.Credentials["model_mapping"])
+	require.Equal(t, initialCompact, storedAfterFullPut.Credentials["compact_model_mapping"])
+	assertExpectedMetadata(t, storedAfterFullPut)
+
+	// 7. Unrelated form PUT omitting credentials with stale extra preserves mappings & server-managed metadata.
+	putUnrelated := httptest.NewRecorder()
+	reqUnrelated := httptest.NewRequest(http.MethodPut, "/api/v1/admin/accounts/77", strings.NewReader(`{"name":"renamed-after-sync","extra":{"openai_passthrough":true,"upstream_model_metadata":{"source":"stale","models":{}}}}`))
+	reqUnrelated.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(putUnrelated, reqUnrelated)
+	require.Equal(t, http.StatusOK, putUnrelated.Code)
+	storedAfterUnrelated := sharedRepo.snapshot(77)
+	require.Equal(t, "renamed-after-sync", storedAfterUnrelated.Name)
+	require.Equal(t, "plus", storedAfterUnrelated.Credentials["plan_type"])
+	require.Equal(t, syncedMappings, storedAfterUnrelated.Credentials["model_mapping"])
+	require.Equal(t, initialCompact, storedAfterUnrelated.Credentials["compact_model_mapping"])
+	assertExpectedMetadata(t, storedAfterUnrelated)
+
+	// 8. Explicit deletion of one gpt-image-* model via normal full-object PUT removes only that model, verified on HTTP readback.
+	reduced := makeExpectedSevenMappings()
+	reduced["gpt-6-astra"] = "gpt-6-astra"
+	delete(reduced, "gpt-image-1")
+	reducedBody, err := json.Marshal(map[string]any{
+		"credentials": map[string]any{
+			"plan_type":             "plus",
+			"model_mapping":         reduced,
+			"compact_model_mapping": initialCompact,
+		},
+	})
+	require.NoError(t, err)
+	putExplicitDelete := httptest.NewRecorder()
+	reqExplicitDelete := httptest.NewRequest(http.MethodPut, "/api/v1/admin/accounts/77", strings.NewReader(string(reducedBody)))
+	reqExplicitDelete.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(putExplicitDelete, reqExplicitDelete)
+	require.Equal(t, http.StatusOK, putExplicitDelete.Code)
+
+	getAfterDelete := httptest.NewRecorder()
+	router.ServeHTTP(getAfterDelete, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/77", nil))
+	require.Equal(t, http.StatusOK, getAfterDelete.Code)
+	var getResp struct {
+		Data struct {
+			Credentials map[string]any `json:"credentials"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(getAfterDelete.Body.Bytes(), &getResp))
+	require.Equal(t, reduced, getResp.Data.Credentials["model_mapping"])
+	require.NotContains(t, getResp.Data.Credentials["model_mapping"], "gpt-image-1")
+	require.Equal(t, "plus", getResp.Data.Credentials["plan_type"])
+	require.Equal(t, initialCompact, getResp.Data.Credentials["compact_model_mapping"])
+	storedAfterExplicitDelete := sharedRepo.snapshot(77)
+	require.Equal(t, "tok-initial", storedAfterExplicitDelete.Credentials["access_token"])
+	assertExpectedMetadata(t, storedAfterExplicitDelete)
+
+	// 9. Legacy full-object PUT clearing model_mapping deletes model_mapping while keeping tokens, plan_type, and compact_model_mapping.
+	putLegacy := httptest.NewRecorder()
+	reqLegacy := httptest.NewRequest(http.MethodPut, "/api/v1/admin/accounts/77", strings.NewReader(`{"credentials":{"plan_type":"pro","compact_model_mapping":{"gpt-5.4":"gpt-5.4-openai-compact"}}}`))
+	reqLegacy.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(putLegacy, reqLegacy)
+	require.Equal(t, http.StatusOK, putLegacy.Code)
+	storedAfterLegacy := sharedRepo.snapshot(77)
+	require.Equal(t, "pro", storedAfterLegacy.Credentials["plan_type"])
+	require.Equal(t, "tok-initial", storedAfterLegacy.Credentials["access_token"])
+	require.NotContains(t, storedAfterLegacy.Credentials, "model_mapping")
+	require.Equal(t, initialCompact, storedAfterLegacy.Credentials["compact_model_mapping"])
 }

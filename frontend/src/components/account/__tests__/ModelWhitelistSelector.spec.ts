@@ -628,4 +628,100 @@ describe('ModelWhitelistSelector', () => {
     expect(showSuccess).not.toHaveBeenCalled()
     expect(showWarning).not.toHaveBeenCalled()
   })
+
+  describe('gpt-image-* sync-upstream persistence', () => {
+    const gptImageModels = [
+      'gpt-image-1',
+      'gpt-image-1.5',
+      'gpt-image-2',
+      'gpt-image-2.5-flare',
+      'gpt-image-2.5-sunburst',
+      'gpt-image-2.6-flare',
+      'gpt-image-2.6-sunburst'
+    ]
+    const imageAliases = [{ from: 'img-custom', to: 'gpt-image-2' }]
+    const cloneImageAliases = () => imageAliases.map(alias => ({ ...alias }))
+
+    it.each([
+      {
+        name: 'text-only catalog',
+        response: {
+          models: ['gpt-6-astra', 'gpt-5.6-sol'],
+          source: 'upstream',
+          warnings: []
+        },
+        expectedEmitted: [...gptImageModels, 'gpt-6-astra', 'gpt-5.6-sol']
+      },
+      {
+        name: 'partial capability metadata catalog',
+        response: {
+          models: ['gpt-6-astra'],
+          source: 'upstream',
+          warnings: [{ code: 'upstream_model_metadata_partial', message: 'partial' }]
+        },
+        expectedEmitted: [...gptImageModels, 'gpt-6-astra']
+      }
+    ])('preserves all 7 gpt-image-* models and non-identity aliases on $name', async ({ response, expectedEmitted }) => {
+      syncUpstreamModels.mockResolvedValue(response)
+      const wrapper = mountSelector({
+        platform: 'openai',
+        accountId: 88,
+        modelValue: [...gptImageModels],
+        modelMappings: cloneImageAliases()
+      })
+
+      await syncButton(wrapper).trigger('click')
+      await flushPromises()
+
+      expect(wrapper.emitted('update:modelValue')).toEqual([[expectedEmitted]])
+      expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
+      expect(wrapper.props('modelMappings')).toEqual([{ from: 'img-custom', to: 'gpt-image-2' }])
+    })
+
+    it('preserves all 7 gpt-image-* models and aliases idempotently on repeat sync', async () => {
+      syncUpstreamModels.mockResolvedValue({
+        models: ['gpt-image-1'],
+        source: 'upstream',
+        warnings: []
+      })
+      const wrapper = mountSelector({
+        platform: 'openai',
+        accountId: 90,
+        modelValue: [...gptImageModels],
+        modelMappings: cloneImageAliases()
+      })
+
+      await syncButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')).toEqual([[[...gptImageModels]]])
+      expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
+      expect(wrapper.props('modelMappings')).toEqual([{ from: 'img-custom', to: 'gpt-image-2' }])
+    })
+
+    it('preserves all 7 gpt-image-* models and aliases when sync returns empty catalog or fails', async () => {
+      syncUpstreamModels.mockResolvedValueOnce({ models: [], source: 'upstream', warnings: [] })
+      const wrapper = mountSelector({
+        platform: 'openai',
+        accountId: 89,
+        modelValue: [...gptImageModels],
+        modelMappings: cloneImageAliases()
+      })
+
+      await syncButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+      expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
+      expect(wrapper.props('modelValue')).toEqual([...gptImageModels])
+      expect(wrapper.props('modelMappings')).toEqual([{ from: 'img-custom', to: 'gpt-image-2' }])
+
+      syncUpstreamModels.mockRejectedValueOnce({ message: 'upstream 502' })
+      await syncButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+      expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
+      expect(wrapper.props('modelValue')).toEqual([...gptImageModels])
+      expect(wrapper.props('modelMappings')).toEqual([{ from: 'img-custom', to: 'gpt-image-2' }])
+      expect(showError).toHaveBeenCalledTimes(1)
+    })
+  })
 })

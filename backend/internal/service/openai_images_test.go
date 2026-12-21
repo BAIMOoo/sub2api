@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +20,202 @@ import (
 	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"golang.org/x/net/http/httpguts"
 )
+
+func testOpenAIImagesOAuthSafeHeaders(t *testing.T, prompt string) {
+	t.Helper()
+	for _, endpoint := range []string{"/v1/images/generations", "/v1/images/edits"} {
+		for _, model := range []string{"gpt-image-2.5-flare", "gpt-image-1"} {
+			t.Run(endpoint+"/"+model, func(t *testing.T) {
+				body, err := json.Marshal(map[string]any{
+					"model": model, "prompt": prompt,
+					"images": []any{map[string]any{"image_url": "data:image/png;base64,AA=="}},
+				})
+				require.NoError(t, err)
+				c, _ := newOpenAIImagesTestContext(t, body)
+				c.Request.URL.Path = endpoint
+				c.Set("api_key", &APIKey{ID: 42})
+				response := openAIImagesJSONResponse()
+				if model == "gpt-image-1" {
+					response = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"image_generation_call\",\"result\":\"aGVsbG8=\"}]}}\n\n"))}
+				}
+				upstream := &httpUpstreamRecorder{resp: response}
+				svc := newOpenAIImagesTestService(upstream)
+				parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+				require.NoError(t, err)
+				_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+				require.NoError(t, err)
+				require.NotNil(t, upstream.lastReq)
+				for _, header := range []string{"Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id"} {
+					value := upstream.lastReq.Header.Get(header)
+					require.True(t, httpguts.ValidHeaderFieldValue(value), "%s has invalid bytes", header)
+					require.NotContains(t, value, "secret-prompt-tail")
+					require.NotContains(t, value, "写实")
+					if header == "X-Codex-Window-Id" {
+						require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,10}$`, value)
+					} else {
+						require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, value)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestForwardOpenAIImagesOAuth_MultilineColonPromptSafeHeaders(t *testing.T) {
+	testOpenAIImagesOAuthSafeHeaders(t, "风格: 写实\n细节: 超长测试\r\t"+strings.Repeat("a", 3800))
+}
+
+func TestForwardOpenAIImagesOAuth_SingleLineColonPromptNoLeak(t *testing.T) {
+	testOpenAIImagesOAuthSafeHeaders(t, "style: secret-prompt-tail")
+}
+
+func TestForwardOpenAIImagesOAuth_RequestIdentityLifecycle(t *testing.T) {
+	body := []byte(`{"model":"gpt-image-2","prompt":"the same prompt"}`)
+	upstream := &httpUpstreamRecorder{}
+	svc := newOpenAIImagesTestService(upstream)
+	newRequest := func(keyID int64, explicit string) (*gin.Context, *OpenAIImagesRequest) {
+		c, _ := newOpenAIImagesTestContext(t, body)
+		c.Set("api_key", &APIKey{ID: keyID})
+		if explicit != "" {
+			c.Request.Header.Set("Session-Id", explicit)
+		}
+		parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+		require.NoError(t, err)
+		return c, parsed
+	}
+	forward := func(c *gin.Context, parsed *OpenAIImagesRequest, account *Account) string {
+		upstream.resp = openAIImagesJSONResponse()
+		_, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
+		require.NoError(t, err)
+		return upstream.lastReq.Header.Get("Session-Id")
+	}
+	account := directImagesTestAccount()
+	otherAccount := directImagesTestAccount()
+	otherAccount.Credentials["chatgpt_account_id"] = "another-account"
+	c, parsed := newRequest(42, "")
+	first := forward(c, parsed, account)
+	require.Equal(t, first, forward(c, parsed, account), "same request retry")
+	require.NotEqual(t, first, forward(c, parsed, otherAccount), "credential failover")
+	c2, parsed2 := newRequest(42, "")
+	require.NotEqual(t, first, forward(c2, parsed2, account), "independent requests")
+	c3, parsed3 := newRequest(42, "client:explicit\nsession")
+	explicit := forward(c3, parsed3, account)
+	c4, parsed4 := newRequest(42, "client:explicit\nsession")
+	require.Equal(t, explicit, forward(c4, parsed4, account), "explicit sessions remain stable")
+	c5, parsed5 := newRequest(43, "client:explicit\nsession")
+	require.NotEqual(t, explicit, forward(c5, parsed5, account), "API keys are isolated")
+}
+
+func TestForwardOpenAIImagesOAuth_FallbackSharesRequestIdentity(t *testing.T) {
+	body := []byte(`{"model":"gpt-image-2","prompt":"fallback"}`)
+	c, _ := newOpenAIImagesTestContext(t, body)
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{StatusCode: 404, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))},
+		{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"image_generation_call\",\"result\":\"aGVsbG8=\"}]}}\n\n"))},
+	}}
+	svc := newOpenAIImagesTestService(upstream)
+	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+	require.NoError(t, err)
+	_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, upstream.requests[0].Header.Get("Session-Id"), upstream.requests[1].Header.Get("Session-Id"))
+}
+
+func TestForwardOpenAIImagesOAuth_ShadowUsesCredentialIdentity(t *testing.T) {
+	body := []byte(`{"model":"gpt-image-2","prompt":"draw"}`)
+	c, _ := newOpenAIImagesTestContext(t, body)
+	c.Set("api_key", &APIKey{ID: 42})
+	c.Request.Header.Set("Session-Id", "the-same-client-session")
+	parent := directImagesTestAccount()
+	parent.Status = StatusActive
+	shadow := &Account{ID: 99, ParentAccountID: &parent.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
+	svc := newOpenAIImagesTestService(upstream)
+	svc.accountRepo = newStubCredRepo(parent)
+	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+	require.NoError(t, err)
+	_, err = svc.ForwardImages(context.Background(), c, shadow, body, parsed, "")
+	require.NoError(t, err)
+	shadowSession := upstream.lastReq.Header.Get("Session-Id")
+	upstream.resp = openAIImagesJSONResponse()
+	_, err = svc.ForwardImages(context.Background(), c, parent, body, parsed, "")
+	require.NoError(t, err)
+	require.Equal(t, shadowSession, upstream.lastReq.Header.Get("Session-Id"))
+
+	other := directImagesTestAccount()
+	other.Credentials["chatgpt_account_id"] = "other-credential"
+	upstream.resp = openAIImagesJSONResponse()
+	_, err = svc.ForwardImages(context.Background(), c, other, body, parsed, "")
+	require.NoError(t, err)
+	require.NotEqual(t, shadowSession, upstream.lastReq.Header.Get("Session-Id"))
+}
+
+func TestForwardOpenAIImagesOAuth_AccessTokenOnlySafeAndIsolated(t *testing.T) {
+	body := []byte(`{"model":"gpt-image-2","prompt":"风格: 写实\n细节: secret-prompt-tail"}`)
+	upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
+	svc := newOpenAIImagesTestService(upstream)
+	account := func(token string) *Account {
+		return &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": token}}
+	}
+	newRequest := func(keyID int64, explicit bool) (*gin.Context, *OpenAIImagesRequest) {
+		c, _ := newOpenAIImagesTestContext(t, body)
+		c.Set("api_key", &APIKey{ID: keyID})
+		if explicit {
+			c.Request.Header.Set("Session-Id", "session:secret\nvalue")
+		}
+		parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+		require.NoError(t, err)
+		return c, parsed
+	}
+	forward := func(c *gin.Context, parsed *OpenAIImagesRequest, account *Account) string {
+		upstream.resp = openAIImagesJSONResponse()
+		_, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
+		require.NoError(t, err)
+		for _, name := range []string{"Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id"} {
+			value := upstream.lastReq.Header.Get(name)
+			require.True(t, httpguts.ValidHeaderFieldValue(value))
+			require.NotContains(t, value, "secret")
+			require.NotContains(t, value, "写实")
+			if name == "X-Codex-Window-Id" {
+				require.Regexp(t, `^[0-9a-f-]{36}:[0-9]{1,10}$`, value)
+			} else {
+				require.Regexp(t, `^[0-9a-f-]{36}$`, value)
+			}
+		}
+		return upstream.lastReq.Header.Get("Session-Id")
+	}
+	firstAccount, secondAccount := account("token-one"), account("token-two")
+	require.Empty(t, codexAccountIdentityNamespace(firstAccount))
+	c, parsed := newRequest(42, true)
+	first := forward(c, parsed, firstAccount)
+	require.Equal(t, first, forward(c, parsed, firstAccount))
+	require.NotEqual(t, first, forward(c, parsed, secondAccount))
+	c2, parsed2 := newRequest(43, true)
+	require.NotEqual(t, first, forward(c2, parsed2, firstAccount))
+	c3, parsed3 := newRequest(42, false)
+	c4, parsed4 := newRequest(42, false)
+	require.NotEqual(t, forward(c3, parsed3, firstAccount), forward(c4, parsed4, firstAccount))
+}
+
+func TestForwardOpenAIImagesOAuth_InvalidExplicitWindowFailsLocally(t *testing.T) {
+	body := []byte(`{"model":"gpt-image-2","prompt":"draw"}`)
+	for _, window := range []string{"session:bad\nprivate", "session:4294967296", "session:1\r"} {
+		c, _ := newOpenAIImagesTestContext(t, body)
+		c.Request.Header.Set("X-Codex-Window-Id", window)
+		upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
+		svc := newOpenAIImagesTestService(upstream)
+		parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+		require.NoError(t, err)
+		_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+		var localErr *OpenAIOutboundHeaderError
+		require.ErrorAs(t, err, &localErr)
+		require.NotContains(t, err.Error(), "private")
+		require.Empty(t, upstream.requests)
+	}
+}
 
 type failingOpenAIImageWriter struct {
 	gin.ResponseWriter
