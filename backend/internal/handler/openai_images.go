@@ -285,6 +285,11 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					zap.Error(err),
 				)
 			} else {
+				var headerErr *service.OpenAIOutboundHeaderError
+				if errors.As(err, &headerErr) {
+					h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", headerErr.Error(), streamStarted)
+					return
+				}
 				var imageUpstreamErr *service.OpenAIImagesUpstreamError
 				if errors.As(err, &imageUpstreamErr) {
 					retryableServerError := service.IsOpenAIImagesRetryableUpstreamError(imageUpstreamErr)
@@ -396,10 +401,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := ip.GetClientIP(c)
-		requestPayloadHash := service.HashUsageRequestPayload(body)
-		if parsed.Multipart {
-			requestPayloadHash = service.HashUsageRequestPayload([]byte(parsed.StickySessionSeed()))
-		}
+		requestPayloadHash := openAIImagesRequestPayloadHash(body, parsed)
 		inboundEndpoint := GetInboundEndpoint(c)
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
@@ -444,6 +446,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		)
 		return
 	}
+}
+
+func openAIImagesRequestPayloadHash(body []byte, parsed *service.OpenAIImagesRequest) string {
+	if parsed != nil && parsed.Multipart {
+		return service.HashUsageRequestPayload([]byte(parsed.StickySessionSeed()))
+	}
+	return service.HashUsageRequestPayload(body)
 }
 
 func (h *OpenAIGatewayHandler) openAIImagesJSONKeepaliveInterval() time.Duration {

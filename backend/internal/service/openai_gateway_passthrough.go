@@ -685,6 +685,11 @@ func (s *OpenAIGatewayService) buildOpenAIPassthroughBaseRequest(
 	}
 	// A WS bridge stays on the upstream wire policy even if a caller reuses
 	// an HTTP ingress context for the builder.
+	if policy != upstreamWSWire && usesOpenAICodexHTTPIdentity(account) {
+		if err := validateCodexHTTPClientWindow(c); err != nil {
+			return nil, err
+		}
+	}
 	httpPolicy := codexHTTPLegacy
 	if policy != upstreamWSWire {
 		httpPolicy = codexHTTPPolicyForRequest(c, account)

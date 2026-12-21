@@ -23,6 +23,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/imroc/req/v3"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -108,6 +109,7 @@ type OpenAIImagesRequest struct {
 	MarkupUpload       *OpenAIImagesUpload
 	Body               []byte
 	bodyHash           string
+	outboundSessionID  string
 }
 
 // Keep SVG author options separate from the image model and its complexity.
@@ -694,6 +696,19 @@ func (s *OpenAIGatewayService) ForwardImages(
 	case AccountTypeAPIKey:
 		return s.forwardOpenAIImagesAPIKey(ctx, c, account, body, parsed, channelMappedModel)
 	case AccountTypeOAuth, AccountTypeSetupToken:
+		if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
+			return nil, err
+		}
+		if parsed.outboundSessionID == "" {
+			parsed.outboundSessionID = explicitOpenAIRequestSessionID(c, body)
+			if parsed.outboundSessionID == "" {
+				id, err := uuid.NewV7()
+				if err != nil {
+					return nil, fmt.Errorf("generate images request identity: %w", err)
+				}
+				parsed.outboundSessionID = id.String()
+			}
+		}
 		return s.forwardOpenAIImagesOAuth(ctx, c, account, parsed, channelMappedModel)
 	default:
 		return nil, fmt.Errorf("unsupported account type: %s", account.Type)

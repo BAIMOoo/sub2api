@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"golang.org/x/net/http/httpguts"
 )
 
 const codexAccountIdentityNamespaceVersion = "v1"
@@ -108,9 +109,24 @@ func scopeCodexAccountIdentityValue(account *Account, apiKeyID int64, kind, raw 
 	return forkHTTPWire.scopeID(account, apiKeyID, kind, raw)
 }
 
+// When account metadata is unavailable, HTTP identities can still be scoped to
+// the actual bearer credential. This does not change the persistent account
+// namespace or WS policy; a rotated bearer intentionally gets a new identity.
+func (p codexWirePolicy) identityNamespace(account *Account) string {
+	namespace := codexAccountIdentityNamespace(account)
+	if namespace != "" || p != forkHTTPWire || !usesOpenAICodexHTTPIdentity(account) {
+		return namespace
+	}
+	if token := strings.TrimSpace(account.GetCredential("access_token")); token != "" {
+		sum := sha256.Sum256([]byte("openai-http-access-token:" + token))
+		return fmt.Sprintf("access-token:%x", sum[:16])
+	}
+	return ""
+}
+
 func (p codexWirePolicy) scopeID(account *Account, apiKeyID int64, kind, raw string) string {
 	raw = strings.TrimSpace(raw)
-	namespace := codexAccountIdentityNamespace(account)
+	namespace := p.identityNamespace(account)
 	if raw == "" || namespace == "" {
 		return raw
 	}
@@ -180,15 +196,48 @@ func uuidV7TimestampMillis(raw string) (uint64, bool) {
 // 但保留 "<uuid>:<n>" 形式的后缀序号：官方 x-codex-window-id 与 client_metadata.window_id
 // 都是 "<会话 uuid>:<窗口序号>"，整体替换会把 ":0" 抹掉，形成官方不存在的形态。
 func scopeCodexAccountIdentityValueKeepSuffix(account *Account, apiKeyID int64, kind, raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if base, suffix, ok := strings.Cut(trimmed, ":"); ok && base != "" {
+	if base, suffix, ok := codexHTTPWindowParts(raw); ok {
 		scoped := scopeCodexAccountIdentityValue(account, apiKeyID, kind, base)
 		if scoped != "" {
 			return scoped + ":" + suffix
 		}
-		return raw
 	}
 	return scopeCodexAccountIdentityValue(account, apiKeyID, kind, raw)
+}
+
+// A window count is an unsigned 32-bit decimal, never arbitrary caller text.
+// Split at the last colon because the session seed itself is opaque.
+func codexHTTPWindowParts(raw string) (string, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	i := strings.LastIndex(trimmed, ":")
+	if i <= 0 || i == len(trimmed)-1 {
+		return "", "", false
+	}
+	base, suffix := trimmed[:i], trimmed[i+1:]
+	if len(suffix) > 10 {
+		return "", "", false
+	}
+	for _, digit := range suffix {
+		if digit < '0' || digit > '9' {
+			return "", "", false
+		}
+	}
+	if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
+		return "", "", false
+	}
+	return base, suffix, true
+}
+
+func validateCodexHTTPClientWindow(c *gin.Context) error {
+	if c == nil || c.Request == nil {
+		return nil
+	}
+	for _, value := range c.Request.Header.Values("x-codex-window-id") {
+		if _, _, ok := codexHTTPWindowParts(value); !ok || value != strings.TrimSpace(value) || !httpguts.ValidHeaderFieldValue(value) {
+			return &OpenAIOutboundHeaderError{reason: "invalid Codex window identity"}
+		}
+	}
+	return nil
 }
 
 // 官方 codex exec 实测（2026-09-28，Linux）的 x-codex-turn-metadata 环境字段取值。
@@ -277,7 +326,7 @@ func applyCodexSessionIdentityHeaders(headers http.Header, fallbackSessionID str
 
 	// 官方窗口是 "<会话 UUID>:<序号>"：保留客户端已有序号，缺失时按首个窗口 ":0" 补。
 	windowSuffix := ":0"
-	if _, suffix, ok := strings.Cut(headers.Get("x-codex-window-id"), ":"); ok && suffix != "" {
+	if _, suffix, ok := codexHTTPWindowParts(headers.Get("x-codex-window-id")); ok {
 		windowSuffix = ":" + suffix
 	}
 
@@ -299,18 +348,21 @@ var codexAccountIdentityFields = [...]struct{ name, httpKind, wsKind string }{
 	{"root_turn_id", "turn", ""}, {"root-turn-id", "turn", ""},
 }
 
-func (p codexWirePolicy) scopeField(account *Account, apiKeyID int64, httpKind, wsKind, raw string) string {
+func (p codexWirePolicy) scopeField(account *Account, apiKeyID int64, name, httpKind, wsKind, raw string) string {
 	if p == upstreamWSWire {
 		if wsKind == "" {
 			return raw
 		}
 		return p.scopeID(account, apiKeyID, wsKind, raw)
 	}
-	return scopeCodexAccountIdentityValueKeepSuffix(account, apiKeyID, httpKind, raw)
+	if name == "window_id" || name == "x-codex-window-id" {
+		return scopeCodexAccountIdentityValueKeepSuffix(account, apiKeyID, httpKind, raw)
+	}
+	return p.scopeID(account, apiKeyID, httpKind, raw)
 }
 
 func (p codexWirePolicy) scopeFields(values map[string]any, account *Account, apiKeyID int64) bool {
-	if values == nil || codexAccountIdentityNamespace(account) == "" {
+	if values == nil || p.identityNamespace(account) == "" {
 		return false
 	}
 	changed := false
@@ -319,7 +371,7 @@ func (p codexWirePolicy) scopeFields(values map[string]any, account *Account, ap
 		if !ok || strings.TrimSpace(raw) == "" {
 			continue
 		}
-		next := p.scopeField(account, apiKeyID, field.httpKind, field.wsKind, raw)
+		next := p.scopeField(account, apiKeyID, field.name, field.httpKind, field.wsKind, raw)
 		if next != raw {
 			values[field.name] = next
 			changed = true
@@ -370,7 +422,7 @@ func codexPromptCacheKeyKind(promptCacheKey, bodySessionID, clientSessionID stri
 }
 
 func applyCodexAccountIdentityClientMetadataMap(requestBody map[string]any, account *Account, apiKeyID int64, clientSessionID string) bool {
-	if requestBody == nil || codexAccountIdentityNamespace(account) == "" {
+	if requestBody == nil || forkHTTPWire.identityNamespace(account) == "" {
 		return false
 	}
 	changed := false
@@ -404,7 +456,7 @@ func applyCodexAccountIdentityClientMetadataRaw(body []byte, account *Account, a
 }
 
 func (p codexWirePolicy) scopeMetadataRaw(body []byte, account *Account, apiKeyID int64, clientSessionID string) ([]byte, bool, error) {
-	if len(body) == 0 || codexAccountIdentityNamespace(account) == "" {
+	if len(body) == 0 || p.identityNamespace(account) == "" {
 		return body, false, nil
 	}
 	root := gjson.ParseBytes(body)
@@ -459,7 +511,7 @@ func applyCodexAccountIdentityHeaders(headers http.Header, account *Account, api
 }
 
 func (p codexWirePolicy) scopeHeaders(headers http.Header, account *Account, apiKeyID int64) {
-	if headers == nil || codexAccountIdentityNamespace(account) == "" {
+	if headers == nil || p.identityNamespace(account) == "" {
 		return
 	}
 	for _, field := range codexAccountIdentityFields {
@@ -470,7 +522,7 @@ func (p codexWirePolicy) scopeHeaders(headers http.Header, account *Account, api
 		}
 		raw := strings.TrimSpace(headers.Get(field.name))
 		if raw != "" {
-			headers.Set(field.name, p.scopeField(account, apiKeyID, field.httpKind, field.wsKind, raw))
+			headers.Set(field.name, p.scopeField(account, apiKeyID, field.name, field.httpKind, field.wsKind, raw))
 		}
 	}
 	if raw := strings.TrimSpace(headers.Get(openAIWSTurnMetadataHeader)); raw != "" {

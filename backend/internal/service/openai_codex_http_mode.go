@@ -382,10 +382,19 @@ func ensureCodexHTTPSession(c *gin.Context, account *Account, request map[string
 	metadata["session_id"], metadata["thread_id"] = session, session
 
 	suffix := "0"
-	if _, value, ok := strings.Cut(firstNonEmptyString(metadata["x-codex-window-id"]), ":"); ok && value != "" {
+	window := firstNonEmptyString(metadata["x-codex-window-id"], metadata["window_id"])
+	if window == "" {
+		if raw, ok := metadata["x-codex-turn-metadata"].(string); ok {
+			window = gjson.Get(raw, "window_id").String()
+		}
+	}
+	if _, value, ok := codexHTTPWindowParts(window); ok {
 		suffix = value
 	}
 	metadata["x-codex-window-id"] = session + ":" + suffix
+	if _, present := metadata["window_id"]; present {
+		metadata["window_id"] = metadata["x-codex-window-id"]
+	}
 
 	turn := map[string]any{}
 	if raw, ok := metadata["x-codex-turn-metadata"].(string); ok && raw != "" {
