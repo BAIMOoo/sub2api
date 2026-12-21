@@ -640,6 +640,7 @@ describe('ModelWhitelistSelector', () => {
       'gpt-image-2.6-sunburst'
     ]
     const imageAliases = [{ from: 'img-custom', to: 'gpt-image-2' }]
+    const cloneImageAliases = () => imageAliases.map(alias => ({ ...alias }))
 
     it.each([
       {
@@ -666,7 +667,7 @@ describe('ModelWhitelistSelector', () => {
         platform: 'openai',
         accountId: 88,
         modelValue: [...gptImageModels],
-        modelMappings: imageAliases
+        modelMappings: cloneImageAliases()
       })
 
       await syncButton(wrapper).trigger('click')
@@ -674,7 +675,7 @@ describe('ModelWhitelistSelector', () => {
 
       expect(wrapper.emitted('update:modelValue')).toEqual([[expectedEmitted]])
       expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
-      expect(wrapper.props('modelMappings')).toEqual(imageAliases)
+      expect(wrapper.props('modelMappings')).toEqual([{ from: 'img-custom', to: 'gpt-image-2' }])
     })
 
     it('preserves all 7 gpt-image-* models and aliases idempotently on repeat sync', async () => {
@@ -687,14 +688,14 @@ describe('ModelWhitelistSelector', () => {
         platform: 'openai',
         accountId: 90,
         modelValue: [...gptImageModels],
-        modelMappings: imageAliases
+        modelMappings: cloneImageAliases()
       })
 
       await syncButton(wrapper).trigger('click')
       await flushPromises()
-      expect(wrapper.emitted('update:modelValue')).toEqual([[gptImageModels]])
+      expect(wrapper.emitted('update:modelValue')).toEqual([[[...gptImageModels]]])
       expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
-      expect(wrapper.props('modelMappings')).toEqual(imageAliases)
+      expect(wrapper.props('modelMappings')).toEqual([{ from: 'img-custom', to: 'gpt-image-2' }])
     })
 
     it('preserves all 7 gpt-image-* models and aliases when sync returns empty catalog or fails', async () => {
@@ -703,19 +704,23 @@ describe('ModelWhitelistSelector', () => {
         platform: 'openai',
         accountId: 89,
         modelValue: [...gptImageModels],
-        modelMappings: imageAliases
+        modelMappings: cloneImageAliases()
       })
 
       await syncButton(wrapper).trigger('click')
       await flushPromises()
       expect(wrapper.emitted('update:modelValue')).toBeUndefined()
       expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
+      expect(wrapper.props('modelValue')).toEqual([...gptImageModels])
+      expect(wrapper.props('modelMappings')).toEqual([{ from: 'img-custom', to: 'gpt-image-2' }])
 
       syncUpstreamModels.mockRejectedValueOnce({ message: 'upstream 502' })
       await syncButton(wrapper).trigger('click')
       await flushPromises()
       expect(wrapper.emitted('update:modelValue')).toBeUndefined()
       expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
+      expect(wrapper.props('modelValue')).toEqual([...gptImageModels])
+      expect(wrapper.props('modelMappings')).toEqual([{ from: 'img-custom', to: 'gpt-image-2' }])
       expect(showError).toHaveBeenCalledTimes(1)
     })
   })

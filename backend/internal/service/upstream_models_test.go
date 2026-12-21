@@ -1420,12 +1420,6 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 	})
 
 	t.Run("empty catalog and upstream failure preserve mappings and existing metadata", func(t *testing.T) {
-		existingMeta := map[string]any{
-			"source": "upstream",
-			"models": map[string]any{
-				"gpt-5.4": map[string]any{"id": "gpt-5.4", "context_window": 200000},
-			},
-		}
 		for _, tc := range []struct {
 			name   string
 			resp   *http.Response
@@ -1451,6 +1445,12 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				existingMeta := map[string]any{
+					"source": "upstream",
+					"models": map[string]any{
+						"gpt-5.4": map[string]any{"id": "gpt-5.4", "context_window": 200000},
+					},
+				}
 				repo := &upstreamModelMetadataRepoStub{accountID: 303}
 				upstream := &httpUpstreamRecorder{responses: []*http.Response{tc.resp}}
 				svc := NewAccountTestService(repo, nil, nil, nil, nil, upstream, &config.Config{
@@ -1476,7 +1476,12 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 					require.Error(t, err)
 				}
 				require.Equal(t, initialMappings, account.Credentials["model_mapping"])
-				require.Equal(t, existingMeta, account.Extra[UpstreamModelMetadataExtraKey])
+				require.Equal(t, map[string]any{
+					"source": "upstream",
+					"models": map[string]any{
+						"gpt-5.4": map[string]any{"id": "gpt-5.4", "context_window": 200000},
+					},
+				}, account.Extra[UpstreamModelMetadataExtraKey])
 				require.Nil(t, repo.updates)
 			})
 		}

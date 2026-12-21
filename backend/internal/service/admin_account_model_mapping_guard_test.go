@@ -61,14 +61,22 @@ func TestAdminAccountUpdate_BaselineMappingPreservationAndExplicitDeletion(t *te
 			},
 		},
 	})
+	expectedInitialMeta := map[string]any{
+		"source": "upstream",
+		"models": map[string]any{
+			"gpt-5.4": map[string]any{"id": "gpt-5.4", "context_window": float64(200000)},
+		},
+	}
 	require.NoError(t, err)
 	require.Equal(t, "renamed-account", updated.Name)
 	require.Equal(t, allSevenGPTImageMappingsWithAlias(), updated.Credentials["model_mapping"])
 	require.Equal(t, map[string]any{"gpt-5.4": "gpt-5.4-openai-compact"}, updated.Credentials["compact_model_mapping"])
-	require.Equal(t, initialMeta, updated.Extra[UpstreamModelMetadataExtraKey])
+	require.Equal(t, expectedInitialMeta, updated.Extra[UpstreamModelMetadataExtraKey])
 
 	reduced := allSevenGPTImageMappingsWithAlias()
 	delete(reduced, "gpt-image-1")
+	expectedReduced := allSevenGPTImageMappingsWithAlias()
+	delete(expectedReduced, "gpt-image-1")
 	afterDelete, err := svc.UpdateAccount(ctx, 401, &UpdateAccountInput{
 		Credentials: map[string]any{
 			"plan_type":             "plus",
@@ -78,7 +86,7 @@ func TestAdminAccountUpdate_BaselineMappingPreservationAndExplicitDeletion(t *te
 	})
 	require.NoError(t, err)
 	require.Equal(t, "at-secret", afterDelete.Credentials["access_token"])
-	require.Equal(t, reduced, afterDelete.Credentials["model_mapping"])
+	require.Equal(t, expectedReduced, afterDelete.Credentials["model_mapping"])
 	require.NotContains(t, afterDelete.Credentials["model_mapping"], "gpt-image-1")
 }
 
