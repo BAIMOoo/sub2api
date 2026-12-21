@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -566,6 +567,31 @@ func TestCodexHTTPForcedImageGeneration_VerifiedModelsDowngradeToStandard(t *tes
 	}
 }
 
+func TestCodexHTTPForcedImageGeneration_DuplicateModelKeyDoesNotBypass(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-6.1-sol","model":"gpt-6.2-sol","input":"draw","tools":[{"type":"image_generation"}],"tool_choice":{"type":"image_generation"}}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	account := codexBodyEncodingTestAccount(2026)
+	account.Extra = map[string]any{"openai_oauth_passthrough": true}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"gpt-6.1-sol": {ID: "gpt-6.1-sol", CodexToolCapabilities: map[string]json.RawMessage{"use_responses_lite": json.RawMessage(`true`)}},
+		"gpt-6.2-sol": {ID: "gpt-6.2-sol", CodexToolCapabilities: map[string]json.RawMessage{"use_responses_lite": json.RawMessage(`true`)}},
+	}})
+	upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	_, err := svc.Forward(context.Background(), c, account, body)
+	require.Error(t, err)
+	assert.Empty(t, upstream.requests)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "tool_choice", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
+	assert.Nil(t, account.RateLimitResetAt)
+	assert.Nil(t, account.TempUnschedulableUntil)
+}
+
 func TestCodexHTTPForcedImageGeneration_AdditionalToolsAndUnverified(t *testing.T) {
 	const tool = `{"type":"image_generation","model":"gpt-image-1","size":"1536x1024","quality":"high"}`
 	for _, model := range []string{"gpt-5.6-luna", "gpt-6.1-sol", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-codex"} {
@@ -923,6 +949,34 @@ func TestCodexHTTPForcedImageGeneration_ImageOnlyAndAggregation(t *testing.T) {
 			require.Equal(t, "model", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
 		})
 	}
+	t.Run("setup-token/passthrough", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.1-sol","stream":false,"input":"draw","tools":[{"type":"image_generation","model":"gpt-image-1","size":"1536x1024"}],"tool_choice":{"type":"image_generation"}}`)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		account := codexBodyEncodingTestAccount(2042)
+		account.Type = AccountTypeSetupToken
+		account.Extra = map[string]any{"openai_oauth_passthrough": true}
+		setCodexHTTPTestMode(account, "gpt-6.1-sol", true)
+		sse := `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ig_1","type":"image_generation_call","status":"completed","size":"1536x1024","result":"aGVsbG8="}}` + "\n\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.1-sol","status":"completed","output":[],"usage":{"input_tokens":15,"output_tokens":28}}}` + "\n\n"
+		upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(sse))}}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+		result, err := svc.Forward(context.Background(), c, account, body)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.NotNil(t, upstream.lastReq)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+		assert.True(t, json.Valid(rec.Body.Bytes()), rec.Body.String())
+		assert.Equal(t, "image_generation_call", gjson.GetBytes(rec.Body.Bytes(), "output.0.type").String())
+		assert.Equal(t, "aGVsbG8=", gjson.GetBytes(rec.Body.Bytes(), "output.0.result").String())
+		assert.Equal(t, 1, result.ImageCount)
+		assert.Equal(t, "gpt-image-1", result.BillingModel)
+		assert.Equal(t, "2K", result.ImageSize)
+	})
 }
 
 func TestCodexHTTPImageToolChoiceByMode(t *testing.T) {

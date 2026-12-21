@@ -125,13 +125,13 @@ func (policy codexHTTPPolicy) normalizeBody(
 		writeCodexHTTPCompatibilityErrorWithDefaultParam(c, err, "tools")
 	}()
 
-	model := gjson.GetBytes(body, "model").String()
-	mode = resolveCodexHTTPMode(c, account, model, body)
-	compact := isOpenAIResponsesCompactPath(c)
 	var request map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &request); err != nil {
 		return nil, mode, fmt.Errorf("decode Codex HTTP body: %w", err)
 	}
+	model := firstNonEmptyString(request["model"])
+	mode = resolveCodexHTTPMode(c, account, model, body)
+	compact := isOpenAIResponsesCompactPath(c)
 	for _, field := range codexHTTPIgnoredControls {
 		delete(request, field)
 	}
