@@ -24,10 +24,11 @@ type codexHTTPMode struct {
 type codexHTTPModeSource string
 
 const (
-	codexHTTPModeSourceAccountMetadata codexHTTPModeSource = "account_metadata"
-	codexHTTPModeSourceModelDefault    codexHTTPModeSource = "model_default"
-	codexHTTPModeSourceRequestFallback codexHTTPModeSource = "request_fallback"
-	codexHTTPModeSourceStandardDefault codexHTTPModeSource = "standard_fallback"
+	codexHTTPModeSourceAccountMetadata     codexHTTPModeSource = "account_metadata"
+	codexHTTPModeSourceModelDefault        codexHTTPModeSource = "model_default"
+	codexHTTPModeSourceRequestFallback     codexHTTPModeSource = "request_fallback"
+	codexHTTPModeSourceStandardDefault     codexHTTPModeSource = "standard_fallback"
+	codexHTTPModeSourceForcedImageStandard codexHTTPModeSource = "forced_image_generation_standard_downgrade"
 )
 
 type codexHTTPAlignmentStatus string
@@ -196,10 +197,22 @@ func (policy codexHTTPPolicy) normalizeBody(
 		}
 	}
 
+	choice, _ := request["tool_choice"].(map[string]any)
+	forcedImageChoice := isOpenAIImageGenerationType(firstNonEmptyString(choice["type"]))
+	forcedImage := hasCodexForcedImageGenerationTool(request)
+	if mode.lite && forcedImage && codexHTTPForcedImageStandardModel(model) {
+		// Evidence covers these exact driver models in Standard layout. This is
+		// attempt-local and must not rewrite the account's preferred capability.
+		mode.lite = false
+		mode.source = codexHTTPModeSourceForcedImageStandard
+		request["parallel_tool_calls"] = true
+		if reasoning, ok := request["reasoning"].(map[string]any); ok {
+			delete(reasoning, "context")
+		}
+	}
+
 	if mode.lite {
-		choice, _ := request["tool_choice"].(map[string]any)
-		if isOpenAIImageGenerationType(firstNonEmptyString(choice["type"])) &&
-			codexToolsContainType(request["tools"], "image_generation") {
+		if forcedImageChoice {
 			return nil, mode, newOpenAIResponsesLiteValidationError(
 				"tool_choice",
 				"Responses Lite cannot preserve a forced image_generation selection during tool conversion. Use %s to generate images.",
@@ -241,6 +254,22 @@ func (policy codexHTTPPolicy) normalizeBody(
 	}
 	logCodexHTTPModeSelection(account, normalized, mode)
 	return normalized, mode, nil
+}
+
+func codexHTTPForcedImageStandardModel(model string) bool {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "gpt-5.6-luna", "gpt-6.1-sol", "gpt-6.3-astra":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasCodexForcedImageGenerationTool(request map[string]any) bool {
+	choice, _ := request["tool_choice"].(map[string]any)
+	return isOpenAIImageGenerationType(firstNonEmptyString(choice["type"])) &&
+		(codexToolsContainType(request["tools"], "image_generation") ||
+			codexInputAdditionalToolsContainType(request["input"], "image_generation"))
 }
 
 // Native selections may reference tools in replay context. Never widen a
@@ -465,11 +494,14 @@ func restoreCodexStandardTools(request map[string]any) error {
 	found := false
 	for _, raw := range input {
 		item, ok := raw.(map[string]any)
-		if !ok || item["type"] != openAIAdditionalToolsItemType {
+		if !ok || strings.TrimSpace(firstNonEmptyString(item["type"])) != openAIAdditionalToolsItemType {
 			filtered = append(filtered, raw)
 			continue
 		}
 		found = true
+		if role, exists := item["role"]; exists && role != openAIAdditionalToolsDefaultRole {
+			return newOpenAIResponsesLiteValidationError("input", "additional_tools carrier role cannot be preserved in Standard layout")
+		}
 		if _, hasID := item["id"]; hasID {
 			return newOpenAIResponsesLiteValidationError("input", "additional_tools carrier id cannot be preserved in Standard layout")
 		}

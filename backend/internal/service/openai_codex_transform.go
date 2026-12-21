@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -1348,6 +1349,37 @@ func validateOpenAIResponsesImageModel(reqBody map[string]any, model string) err
 	return fmt.Errorf("/v1/responses image_generation requests require a Responses-capable text model; image-only model %q is not allowed", model)
 }
 
+func validateCodexHTTPImageOnlyBridge(reqBody map[string]any) error {
+	model := strings.TrimSpace(firstNonEmptyString(reqBody["model"]))
+	if requiresCodexDirectImages(strings.ToLower(model)) {
+		return newOpenAIResponsesLiteValidationError("model", "model %q requires the native Images endpoint and cannot be preserved by the Responses bridge", model)
+	}
+	if tools, exists := reqBody["tools"]; exists && tools != nil {
+		if _, ok := tools.([]any); !ok {
+			return newOpenAIResponsesLiteValidationError("tools", "image-only Responses tools must be an array")
+		}
+	}
+	tool := findOpenAIMapImageGenerationTool(reqBody["tools"])
+	if tool == nil {
+		tool = findOpenAIMapAdditionalImageGenerationTool(reqBody["input"])
+	}
+	for _, key := range []string{"size", "quality", "background", "output_format", "output_compression", "moderation", "style", "partial_images"} {
+		value, present := reqBody[key]
+		if existing, exists := tool[key]; present && value != nil && exists && !reflect.DeepEqual(value, existing) {
+			return newOpenAIResponsesLiteValidationError(key, "conflicting image option %q cannot be preserved by the Responses bridge", key)
+		}
+	}
+	return nil
+}
+
+func preserveCodexHTTPForcedImageTools(reqBody map[string]any) bool {
+	if hasCodexForcedImageGenerationTool(reqBody) {
+		return true
+	}
+	_, hasChoice := reqBody["tool_choice"]
+	return !hasChoice && isOpenAIImageGenerationModel(firstNonEmptyString(reqBody["model"]))
+}
+
 func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any) bool {
 	if len(reqBody) == 0 {
 		return false
@@ -1359,28 +1391,21 @@ func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any) bool {
 
 	modified := false
 	tools, _ := reqBody["tools"].([]any)
-	imageToolIndex := -1
-	for i, rawTool := range tools {
-		toolMap, ok := rawTool.(map[string]any)
-		if !ok {
-			continue
-		}
-		if strings.TrimSpace(firstNonEmptyString(toolMap["type"])) == "image_generation" {
-			imageToolIndex = i
-			break
-		}
+	imageTool := findOpenAIMapImageGenerationTool(tools)
+	if imageTool == nil {
+		imageTool = findOpenAIMapAdditionalImageGenerationTool(reqBody["input"])
 	}
-	if imageToolIndex < 0 {
-		tools = append(tools, map[string]any{
+	if imageTool == nil {
+		imageTool = map[string]any{
 			"type":  "image_generation",
 			"model": imageModel,
-		})
-		imageToolIndex = len(tools) - 1
+		}
+		tools = append(tools, imageTool)
 		reqBody["tools"] = tools
 		modified = true
 	}
 
-	if toolMap, ok := tools[imageToolIndex].(map[string]any); ok {
+	if toolMap := imageTool; toolMap != nil {
 		if strings.TrimSpace(firstNonEmptyString(toolMap["model"])) == "" {
 			toolMap["model"] = imageModel
 			modified = true

@@ -530,6 +530,401 @@ func TestCodexHTTPPreservesExplicitImageToolDespiteLegacyAccountPolicy(t *testin
 	}
 }
 
+func TestCodexHTTPForcedImageGeneration_VerifiedModelsDowngradeToStandard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, model := range []string{"gpt-5.6-luna", "gpt-6.1-sol", "gpt-6.3-astra"} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(model+"/passthrough="+boolString(passthrough), func(t *testing.T) {
+				body := []byte(`{"model":"` + model + `","stream":false,"input":"draw","tools":[{"type":"image_generation","model":"gpt-image-1","size":"1536x1024","quality":"high"}],"tool_choice":{"type":"image_generation"},"reasoning":{"effort":"low","context":"all_turns"},"parallel_tool_calls":false}`)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				account := codexBodyEncodingTestAccount(2012)
+				account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+				setCodexHTTPTestMode(account, model, true)
+				metadata, err := json.Marshal(account.Extra)
+				require.NoError(t, err)
+				upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+
+				_, err = svc.Forward(context.Background(), c, account, body)
+				require.NotNil(t, upstream.lastReq, "forced image request must reach upstream; local status=%d error=%v body=%s", rec.Code, err, rec.Body.String())
+				require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
+				require.JSONEq(t, `{"type":"image_generation","model":"gpt-image-1","size":"1536x1024","quality":"high"}`, gjson.GetBytes(upstream.lastBody, "tools.0").Raw)
+				require.JSONEq(t, `{"type":"image_generation"}`, gjson.GetBytes(upstream.lastBody, "tool_choice").Raw)
+				require.False(t, gjson.GetBytes(upstream.lastBody, `input.#(type=="additional_tools")`).Exists())
+				require.Empty(t, upstream.lastReq.Header.Get(responsesLiteHeader))
+				require.False(t, gjson.GetBytes(upstream.lastBody, "reasoning.context").Exists())
+				require.True(t, gjson.GetBytes(upstream.lastBody, "parallel_tool_calls").Bool())
+				after, err := json.Marshal(account.Extra)
+				require.NoError(t, err)
+				require.JSONEq(t, string(metadata), string(after))
+			})
+		}
+	}
+}
+
+func TestCodexHTTPForcedImageGeneration_AdditionalToolsAndUnverified(t *testing.T) {
+	const tool = `{"type":"image_generation","model":"gpt-image-1","size":"1536x1024","quality":"high"}`
+	for _, model := range []string{"gpt-5.6-luna", "gpt-6.1-sol", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-codex"} {
+		for _, passthrough := range []bool{false, true} {
+			for _, carrier := range []bool{false, true} {
+				t.Run(model+"/passthrough="+boolString(passthrough)+"/carrier="+boolString(carrier), func(t *testing.T) {
+					declaration := `"input":"draw","tools":[` + tool + `]`
+					if carrier {
+						declaration = `"input":[{"type":"additional_tools","role":"developer","tools":[` + tool + `]},{"role":"user","content":"draw"}]`
+					}
+					body := []byte(`{"model":"` + model + `",` + declaration + `,"tool_choice":{"type":"image_generation"}}`)
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+					c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+					SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+					account := codexBodyEncodingTestAccount(2020)
+					account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+					setCodexHTTPTestMode(account, model, true)
+					upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+					svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+					_, err := svc.Forward(context.Background(), c, account, body)
+					require.Error(t, err)
+					if !codexHTTPForcedImageStandardModel(model) {
+						require.Empty(t, upstream.requests)
+						require.Equal(t, http.StatusBadRequest, rec.Code)
+						require.Equal(t, "invalid_request_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+						require.Equal(t, "tool_choice", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
+						require.Nil(t, account.RateLimitResetAt)
+						require.Nil(t, account.TempUnschedulableUntil)
+						return
+					}
+					require.NotNil(t, upstream.lastReq, "local response: %s", rec.Body.String())
+					require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
+					require.JSONEq(t, tool, gjson.GetBytes(upstream.lastBody, "tools.0").Raw)
+					require.JSONEq(t, `{"type":"image_generation"}`, gjson.GetBytes(upstream.lastBody, "tool_choice").Raw)
+					require.False(t, gjson.GetBytes(upstream.lastBody, `input.#(type=="additional_tools")`).Exists())
+					require.Empty(t, upstream.lastReq.Header.Get(responsesLiteHeader))
+				})
+			}
+		}
+	}
+	for _, passthrough := range []bool{false, true} {
+		t.Run("trimmed-carrier-type/passthrough="+boolString(passthrough), func(t *testing.T) {
+			body := []byte(`{"model":"gpt-6.1-sol","input":[{"type":" additional_tools ","role":"developer","tools":[` + tool + `]},{"role":"user","content":"draw"}],"tool_choice":{"type":"image_generation"}}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			account := codexBodyEncodingTestAccount(2025)
+			account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+			setCodexHTTPTestMode(account, "gpt-6.1-sol", true)
+			upstream := captureCodexHTTPForward(t, c, account, body, &config.Config{})
+			require.JSONEq(t, tool, gjson.GetBytes(upstream.lastBody, "tools.0").Raw)
+			require.False(t, gjson.GetBytes(upstream.lastBody, `input.#(type==" additional_tools ")`).Exists())
+		})
+		t.Run("function-spoof/passthrough="+boolString(passthrough), func(t *testing.T) {
+			body := []byte(`{"model":"gpt-6.1-sol","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"image_generation","description":"not a native tool","parameters":{"type":"object"}}]},{"role":"user","content":"draw"}],"tool_choice":{"type":"image_generation"}}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			account := codexBodyEncodingTestAccount(2021)
+			account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+			setCodexHTTPTestMode(account, "gpt-6.1-sol", true)
+			upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			_, err := svc.Forward(context.Background(), c, account, body)
+			require.Error(t, err)
+			require.Empty(t, upstream.requests)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Equal(t, "tool_choice", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
+		})
+		t.Run("function-selection/passthrough="+boolString(passthrough), func(t *testing.T) {
+			body := []byte(`{"model":"gpt-6.1-sol","input":"continue","tools":[{"type":"function","name":"image_generation","description":"ordinary function","parameters":{"type":"object"}}],"tool_choice":{"type":"function","name":"image_generation"}}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			account := codexBodyEncodingTestAccount(2024)
+			account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+			setCodexHTTPTestMode(account, "gpt-6.1-sol", true)
+			upstream := captureCodexHTTPForward(t, c, account, body, &config.Config{})
+			require.Equal(t, "true", upstream.lastReq.Header.Get(responsesLiteHeader))
+			require.Equal(t, "function", gjson.GetBytes(upstream.lastBody, "tool_choice.type").String())
+		})
+	}
+}
+
+func TestCodexHTTPForcedImageGeneration_PreservesToolParameters(t *testing.T) {
+	const tool = `{"type":"image_generation","model":"gpt-image-2","size":"1536x1024","quality":"high","output_format":"png","input_fidelity":"high","partial_images":2}`
+	for _, passthrough := range []bool{false, true} {
+		for _, carrier := range []bool{false, true} {
+			t.Run("passthrough="+boolString(passthrough)+"/carrier="+boolString(carrier), func(t *testing.T) {
+				declaration := `"input":"draw","tools":[` + tool + `]`
+				if carrier {
+					declaration = `"input":[{"type":"additional_tools","role":"developer","tools":[` + tool + `]},{"role":"user","content":"draw"}]`
+				}
+				body := []byte(`{"model":"gpt-6.1-sol",` + declaration + `,"tool_choice":{"type":"image_generation"}}`)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				account := codexBodyEncodingTestAccount(2022)
+				account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+				setCodexHTTPTestMode(account, "gpt-6.1-sol", true)
+				upstream := captureCodexHTTPForward(t, c, account, body, &config.Config{})
+				require.JSONEq(t, tool, gjson.GetBytes(upstream.lastBody, "tools.0").Raw)
+			})
+		}
+	}
+}
+
+func TestCodexHTTPForcedImageGeneration_ImageOnlyConflictingOptionsRejected(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, carrier := range []bool{false, true} {
+			t.Run("passthrough="+boolString(passthrough)+"/carrier="+boolString(carrier), func(t *testing.T) {
+				declaration := `"input":"draw","tools":[{"type":"image_generation","size":"1024x1024"}]`
+				if carrier {
+					declaration = `"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"image_generation","size":"1024x1024"}]},{"role":"user","content":"draw"}]`
+				}
+				body := []byte(`{"model":"gpt-image-2","size":"1536x1024",` + declaration + `,"tool_choice":{"type":"image_generation"}}`)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				account := codexBodyEncodingTestAccount(2023)
+				account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+				upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				_, err := svc.Forward(context.Background(), c, account, body)
+				require.Error(t, err)
+				require.Empty(t, upstream.requests)
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Equal(t, "size", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
+			})
+		}
+	}
+}
+
+func TestCodexHTTPForcedImageGeneration_AttemptsAndOrdinaryLite(t *testing.T) {
+	for _, model := range []string{"gpt-5.6-luna", "gpt-6.1-sol", "gpt-6.3-astra"} {
+		t.Run(model, func(t *testing.T) {
+			forced := []byte(`{"model":"` + model + `","input":"draw","tools":[{"type":"image_generation"}],"tool_choice":{"type":"image_generation"}}`)
+			auto := []byte(`{"model":"` + model + `","input":"draw","tools":[{"type":"image_generation"}],"tool_choice":"auto"}`)
+			conversation := []byte(`{"model":"` + model + `","input":"hello"}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			first := codexBodyEncodingTestAccount(2031)
+			second := codexBodyEncodingTestAccount(2032)
+			setCodexHTTPTestMode(first, model, true)
+			setCodexHTTPTestMode(second, model, false)
+			original := bytes.Clone(forced)
+
+			_, mode, err := codexHTTPExec.normalizeBody(c, first, forced)
+			require.NoError(t, err)
+			require.False(t, mode.lite)
+			require.Equal(t, codexHTTPModeSourceForcedImageStandard, mode.source)
+			_, mode, err = codexHTTPExec.normalizeBody(c, second, forced)
+			require.NoError(t, err)
+			require.False(t, mode.lite)
+			require.Equal(t, codexHTTPModeSourceAccountMetadata, mode.source)
+			for _, ordinary := range [][]byte{auto, conversation} {
+				normalized, mode, err := codexHTTPExec.normalizeBody(c, first, ordinary)
+				require.NoError(t, err)
+				require.True(t, mode.lite)
+				require.Equal(t, codexHTTPModeSourceAccountMetadata, mode.source)
+				require.False(t, gjson.GetBytes(normalized, "tools").Exists())
+				require.Equal(t, "all_turns", gjson.GetBytes(normalized, "reasoning.context").String())
+			}
+			require.Equal(t, original, forced)
+			require.True(t, resolveCodexHTTPMode(c, first, model, forced).lite)
+		})
+	}
+}
+
+func TestCodexHTTPForcedImageGeneration_OrdinaryForwardRemainsLite(t *testing.T) {
+	for _, model := range []string{"gpt-5.6-luna", "gpt-6.1-sol", "gpt-6.3-astra"} {
+		for _, passthrough := range []bool{false, true} {
+			for _, declaration := range []string{`"input":"hello"`, `"input":"draw","tools":[{"type":"image_generation"}],"tool_choice":"auto"`} {
+				t.Run(model+"/passthrough="+boolString(passthrough)+"/"+declaration, func(t *testing.T) {
+					body := []byte(`{"model":"` + model + `",` + declaration + `}`)
+					c, _ := gin.CreateTestContext(httptest.NewRecorder())
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+					c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+					SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+					account := codexBodyEncodingTestAccount(2033)
+					account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+					setCodexHTTPTestMode(account, model, true)
+					upstream := captureCodexHTTPForward(t, c, account, body, &config.Config{})
+					require.Equal(t, "true", upstream.lastReq.Header.Get(responsesLiteHeader))
+					require.False(t, gjson.GetBytes(upstream.lastBody, "tools").Exists())
+					require.Equal(t, "all_turns", gjson.GetBytes(upstream.lastBody, "reasoning.context").String())
+					if strings.Contains(declaration, "image_generation") {
+						require.Equal(t, "image_generation", gjson.GetBytes(upstream.lastBody, `input.#(type=="additional_tools").tools.0.type`).String())
+						require.Equal(t, "auto", gjson.GetBytes(upstream.lastBody, "tool_choice").String())
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCodexHTTPForcedImageGeneration_ForwardFailoverUsesFinalAccount(t *testing.T) {
+	body := []byte(`{"model":"image-alias","input":"draw","tools":[{"type":"image_generation"}],"tool_choice":{"type":"image_generation"}}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	first := codexBodyEncodingTestAccount(2034)
+	first.Credentials["model_mapping"] = map[string]any{"image-alias": "gpt-6.1-sol"}
+	setCodexHTTPTestMode(first, "gpt-6.1-sol", true)
+	second := codexBodyEncodingTestAccount(2035)
+	second.Credentials["model_mapping"] = map[string]any{"image-alias": "gpt-6.2-sol"}
+	setCodexHTTPTestMode(second, "gpt-6.2-sol", true)
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited","type":"rate_limit_error"}}`)),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	_, err := svc.Forward(context.Background(), c, first, body)
+	var failover *UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, "gpt-6.1-sol", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Empty(t, upstream.lastReq.Header.Get(responsesLiteHeader))
+	_, err = svc.Forward(context.Background(), c, second, body)
+	require.Error(t, err)
+	require.Len(t, upstream.requests, 1, "second account must reject before dispatch")
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Equal(t, "invalid_request_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+	require.Nil(t, second.RateLimitResetAt)
+	require.Nil(t, second.TempUnschedulableUntil)
+	require.Equal(t, "image-alias", gjson.GetBytes(body, "model").String())
+}
+
+func TestCodexHTTPForcedImageGeneration_ImagesWrapper(t *testing.T) {
+	t.Setenv("SUB2API_IMAGES_MAIN_MODEL", "gpt-5.6-luna")
+	body, err := buildOpenAIImagesResponsesRequest(&OpenAIImagesRequest{Prompt: "draw", Model: "gpt-image-1", Size: "1536x1024"}, "gpt-image-1")
+	require.NoError(t, err)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	account := codexBodyEncodingTestAccount(2036)
+	setCodexHTTPTestMode(account, "gpt-5.6-luna", true)
+	normalized, mode, err := codexHTTPExec.normalizeBody(c, account, body)
+	require.NoError(t, err)
+	require.False(t, mode.lite)
+	require.Equal(t, codexHTTPModeSourceForcedImageStandard, mode.source)
+	require.Equal(t, "gpt-5.6-luna", gjson.GetBytes(normalized, "model").String())
+	require.Equal(t, "gpt-image-1", gjson.GetBytes(normalized, "tools.0.model").String())
+	require.Equal(t, "image_generation", gjson.GetBytes(normalized, "tool_choice.type").String())
+	require.False(t, gjson.GetBytes(normalized, `input.#(type=="additional_tools")`).Exists())
+}
+
+func TestCodexHTTPForcedImageGeneration_CarrierBilling(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		t.Run("passthrough="+boolString(passthrough), func(t *testing.T) {
+			body := []byte(`{"model":"gpt-6.3-astra","stream":false,"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"image_generation","model":"gpt-image-1","size":"1536x1024"}]},{"role":"user","content":"draw"}],"tool_choice":{"type":"image_generation"}}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			account := codexBodyEncodingTestAccount(2037)
+			account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+			setCodexHTTPTestMode(account, "gpt-6.3-astra", true)
+			sse := `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ig_1","type":"image_generation_call","status":"completed","result":"aGVsbG8=","size":"1536x1024"}}` + "\n\n" +
+				`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":5,"output_tokens":3}}}` + "\n\n"
+			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(sse))}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			result, err := svc.Forward(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.Equal(t, "gpt-image-1", result.BillingModel)
+			require.Equal(t, "2K", result.ImageSize)
+			require.Equal(t, "1536x1024", result.ImageInputSize)
+			require.Equal(t, "1536x1024", gjson.GetBytes(upstream.lastBody, "tools.0.size").String())
+			require.Equal(t, "aGVsbG8=", gjson.GetBytes(rec.Body.Bytes(), "output.0.result").String())
+		})
+	}
+}
+
+func TestCodexHTTPForcedImageGeneration_ImageOnlyAndAggregation(t *testing.T) {
+	t.Setenv("SUB2API_IMAGES_MAIN_MODEL", "gpt-5.6-luna")
+	for _, model := range []string{"gpt-image-2", "gpt-5.6-luna", "gpt-6.1-sol", "gpt-6.3-astra"} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(model+"/passthrough="+boolString(passthrough), func(t *testing.T) {
+				body := []byte(`{"model":"` + model + `","stream":false,"input":"draw","tools":[{"type":"image_generation","model":"gpt-image-1","size":"1536x1024"}],"tool_choice":{"type":"image_generation"}}`)
+				driver := model
+				if model == "gpt-image-2" {
+					driver = "gpt-5.6-luna"
+					body = []byte(`{"model":"gpt-image-2","stream":false,"input":"draw","size":"1536x1024"}`)
+				}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				account := codexBodyEncodingTestAccount(2040)
+				account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+				if passthrough && model == "gpt-image-2" {
+					account.Extra["openai_passthrough_model_filter"] = true
+					account.Credentials["model_mapping"] = map[string]any{"gpt-image-2": "gpt-6.2-sol"}
+					require.True(t, account.IsModelSupported("gpt-image-2"))
+					require.False(t, account.IsModelSupported("gpt-6.2-sol"))
+				}
+				setCodexHTTPTestMode(account, driver, true)
+				sse := `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ig_1","type":"image_generation_call","status":"completed","size":"1536x1024","output_format":"png","result":"aGVsbG8="}}` + "\n\n" +
+					`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[]}}` + "\n\n" +
+					`data: {"type":"response.completed","response":{"id":"resp_1","model":"` + driver + `","status":"completed","output":[],"usage":{"input_tokens":15,"output_tokens":28,"total_tokens":43},"tool_usage":{"image_gen":{"input_tokens":15,"output_tokens":343,"total_tokens":358}}}}` + "\n\n"
+				upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(sse))}}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				result, err := svc.Forward(context.Background(), c, account, body)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+				require.Equal(t, driver, gjson.GetBytes(upstream.lastBody, "model").String())
+				require.Empty(t, upstream.lastReq.Header.Get(responsesLiteHeader))
+				require.Equal(t, "image_generation", gjson.GetBytes(upstream.lastBody, "tool_choice.type").String())
+				require.Equal(t, "1536x1024", gjson.GetBytes(upstream.lastBody, "tools.0.size").String())
+				require.Equal(t, "aGVsbG8=", gjson.GetBytes(rec.Body.Bytes(), "output.0.result").String())
+				require.Equal(t, "msg_1", gjson.GetBytes(rec.Body.Bytes(), "output.1.id").String())
+				require.Equal(t, int64(43), gjson.GetBytes(rec.Body.Bytes(), "usage.total_tokens").Int())
+				require.Equal(t, int64(358), gjson.GetBytes(rec.Body.Bytes(), "tool_usage.image_gen.total_tokens").Int())
+				require.Equal(t, 1, result.ImageCount)
+				require.Equal(t, "2K", result.ImageSize)
+				if model == "gpt-image-2" {
+					require.Equal(t, "gpt-image-2", result.BillingModel)
+				} else {
+					require.Equal(t, model, gjson.GetBytes(rec.Body.Bytes(), "model").String())
+					require.Equal(t, "gpt-image-1", result.BillingModel)
+				}
+			})
+		}
+	}
+	for _, passthrough := range []bool{false, true} {
+		t.Run("direct-only-2.6/passthrough="+boolString(passthrough), func(t *testing.T) {
+			body := []byte(`{"model":"gpt-image-2.6-flare","input":"draw"}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			account := codexBodyEncodingTestAccount(2041)
+			account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+			upstream := &httpUpstreamRecorder{resp: newCodexHTTPSyntheticErrorResponse()}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			_, err := svc.Forward(context.Background(), c, account, body)
+			require.Error(t, err)
+			require.Empty(t, upstream.requests)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Equal(t, "model", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
+		})
+	}
+}
+
 func TestCodexHTTPImageToolChoiceByMode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const forcedImageChoice = `{"type":"image_generation"}`

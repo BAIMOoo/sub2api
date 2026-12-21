@@ -176,6 +176,29 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			}
 		}
 	}
+	if httpPolicy.usesFixedExecContract() && !isOpenAIResponsesCompactPath(c) &&
+		isOpenAIImageGenerationModel(gjson.GetBytes(body, "model").String()) {
+		var request map[string]any
+		if err := decodeOpenAIJSONUseNumber(body, &request); err != nil {
+			return nil, fmt.Errorf("decode image-only passthrough request: %w", err)
+		}
+		if err := validateCodexHTTPImageOnlyBridge(request); err != nil {
+			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+			writeCodexHTTPCompatibilityErrorWithDefaultParam(c, err, "model")
+			return nil, err
+		}
+		if !preserveCodexHTTPForcedImageTools(request) {
+			normalizeOpenAIResponsesImageGenerationTools(request)
+		}
+		if normalizeOpenAIResponsesImageOnlyModel(request) {
+			var err error
+			body, err = marshalOpenAIUpstreamJSON(request)
+			if err != nil {
+				return nil, fmt.Errorf("encode image-only passthrough request: %w", err)
+			}
+			upstreamPassthroughModel = strings.TrimSpace(firstNonEmptyString(request["model"]))
+		}
+	}
 
 	if account != nil && account.UsesOpenAICodexProtocol() {
 		if s.useUpstreamInstructionsCompat(httpPolicy) {
@@ -248,6 +271,23 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 	}
 	if account != nil && account.IsOpenAI() {
+		// The shared compatibility pass normalizes image tool options for legacy
+		// clients. A forced fixed-HTTP selection must retain the caller's native
+		// declaration, including options that pass cannot represent losslessly.
+		type preservedImageTool struct {
+			index int
+			raw   string
+		}
+		var preservedImageTools []preservedImageTool
+		if httpPolicy.usesFixedExecContract() && isOpenAIImageGenerationType(openAIJSONString(gjson.GetBytes(body, "tool_choice.type"))) {
+			if tools := gjson.GetBytes(body, "tools"); tools.IsArray() {
+				for index, tool := range tools.Array() {
+					if isOpenAIImageGenerationType(openAIJSONString(tool.Get("type"))) {
+						preservedImageTools = append(preservedImageTools, preservedImageTool{index: index, raw: tool.Raw})
+					}
+				}
+			}
+		}
 		responsesLite := isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) || isOpenAIResponsesLiteWebSocketPayload(body)
 		normalizedBody, normalized, normalizeErr := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{
 			Config:        s.cfg,
@@ -260,6 +300,23 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 		if normalized {
 			body = normalizedBody
+		}
+		for _, tool := range preservedImageTools {
+			path := "tools." + strconv.Itoa(tool.index)
+			current := gjson.GetBytes(body, path)
+			if !isOpenAIImageGenerationType(openAIJSONString(current.Get("type"))) {
+				err := newOpenAIResponsesLiteValidationError("tools", "image tool declaration cannot be preserved during passthrough conversion")
+				setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+				writeCodexHTTPCompatibilityErrorWithDefaultParam(c, err, "tools")
+				return nil, err
+			}
+			if current.Raw != tool.raw {
+				var err error
+				body, err = sjson.SetRawBytes(body, path, []byte(tool.raw))
+				if err != nil {
+					return nil, fmt.Errorf("restore passthrough image tool: %w", err)
+				}
+			}
 		}
 		if account.IsOpenAIOAuthLike() && !httpPolicy.usesFixedExecContract() {
 			aliasedBody, reverse, aliased, aliasErr := aliasOpenAIOAuthReservedToolNamesBody(body)
