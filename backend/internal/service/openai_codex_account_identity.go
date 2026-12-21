@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -228,13 +229,27 @@ func codexHTTPWindowParts(raw string) (string, string, bool) {
 	return base, suffix, true
 }
 
+// OpenAIClientWindowHeaderError identifies an invalid client-supplied window,
+// distinct from internal outbound-header safety checks.
+type OpenAIClientWindowHeaderError struct{ *OpenAIOutboundHeaderError }
+
+func (e *OpenAIClientWindowHeaderError) Unwrap() error { return e.OpenAIOutboundHeaderError }
+
 func validateCodexHTTPClientWindow(c *gin.Context) error {
 	if c == nil || c.Request == nil {
 		return nil
 	}
 	for _, value := range c.Request.Header.Values("x-codex-window-id") {
-		if _, _, ok := codexHTTPWindowParts(value); !ok || value != strings.TrimSpace(value) || !httpguts.ValidHeaderFieldValue(value) {
-			return &OpenAIOutboundHeaderError{reason: "invalid Codex window identity"}
+		invalid := len(value) > 4096 || !httpguts.ValidHeaderFieldValue(value)
+		if strings.TrimSpace(value) != "" {
+			invalid = invalid || strings.IndexFunc(value, unicode.IsControl) >= 0
+			if strings.Contains(value, ":") {
+				_, _, ok := codexHTTPWindowParts(value)
+				invalid = invalid || !ok
+			}
+		}
+		if invalid {
+			return &OpenAIClientWindowHeaderError{&OpenAIOutboundHeaderError{reason: "invalid Codex window identity"}}
 		}
 	}
 	return nil
@@ -306,6 +321,12 @@ func applyCodexTurnMetadataEnvironment(headers http.Header) bool {
 func applyCodexSessionIdentityHeaders(headers http.Header, fallbackSessionID string) {
 	if headers == nil {
 		return
+	}
+	window := strings.TrimSpace(headers.Get("x-codex-window-id"))
+	if window == "" {
+		headers.Del("x-codex-window-id")
+	} else if !strings.Contains(window, ":") {
+		headers.Set("x-codex-window-id", window+":0")
 	}
 
 	// 取值优先级：官方头名 > 客户端下划线形态 > 调用方给的会话回退值（通常是

@@ -23,6 +23,91 @@ type codexAccountIdentityRepoStub struct {
 	account *Account
 }
 
+func TestCodexHTTPClientWindowLegacyBuilders(t *testing.T) {
+	account := directImagesTestAccount()
+	body := []byte(`{"model":"gpt-5.2","input":"private prompt"}`)
+	for _, tc := range []struct {
+		name, window string
+		invalid      bool
+	}{
+		{"numeric", "1", false},
+		{"opaque", "client-window", false},
+		{"uuid", "018f2222-2222-7222-8222-222222222222", false},
+		{"spaced", " client-window ", false},
+		{"max_suffix", "session:4294967295", false},
+		{"empty", "", false},
+		{"whitespace", "  ", false},
+		{"whitespace_tab", " \t", false},
+		{"bad_suffix", "session:bad", true},
+		{"overflow", "session:4294967296", true},
+		{"missing_base", ":1", true},
+		{"missing_suffix", "session:", true},
+		{"control", "private\nwindow", true},
+		{"embedded_tab", "private\twindow", true},
+		{"unicode_control", "private\u0080window", true},
+		{"oversize", strings.Repeat("x", 4097), true},
+	} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/passthrough=%t", tc.name, passthrough), func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				c.Request.Header.Set("X-Codex-Window-Id", tc.window)
+				upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
+				svc := newOpenAIImagesTestService(upstream)
+				var req *http.Request
+				var err error
+				if passthrough {
+					req, err = svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "token")
+				} else {
+					req, err = svc.buildUpstreamRequest(context.Background(), c, account, body, "token", false, "", false)
+				}
+				if tc.invalid {
+					var headerErr *OpenAIOutboundHeaderError
+					require.ErrorAs(t, err, &headerErr)
+					require.NotContains(t, err.Error(), tc.window)
+					require.Empty(t, upstream.requests)
+					return
+				}
+				require.NoError(t, err)
+				if strings.TrimSpace(tc.window) == "" {
+					require.NotContains(t, req.Header, "X-Codex-Window-Id")
+				} else {
+					base, suffix, ok := codexHTTPWindowParts(tc.window)
+					if !ok {
+						base, suffix = strings.TrimSpace(tc.window), "0"
+					}
+					require.Equal(t, scopeCodexAccountIdentityValue(account, 0, "session", base)+":"+suffix, req.Header.Get("X-Codex-Window-Id"))
+				}
+				_, err = svc.doOpenAIUpstream(req, "", account)
+				require.NoError(t, err)
+				require.Len(t, upstream.requests, 1)
+			})
+		}
+	}
+}
+
+func TestOpenAIOutboundHeaderErrorTransportDoesNotMarkUpstream502(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		error func(*gin.Context) error
+	}{
+		{"client", func(c *gin.Context) error { return validateCodexHTTPClientWindow(c) }},
+		{"internal", func(*gin.Context) error { return &OpenAIOutboundHeaderError{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Request.Header.Set("X-Codex-Window-Id", "session:bad")
+			err := tc.error(c)
+			require.Error(t, err)
+			result := (&OpenAIGatewayService{}).handleOpenAIUpstreamTransportError(context.Background(), c, directImagesTestAccount(), err, false)
+			require.Same(t, err, result)
+			_, marked := c.Get(OpsUpstreamStatusCodeKey)
+			require.False(t, marked, "local header errors must not be recorded as an upstream 502")
+		})
+	}
+}
+
 func TestCodexAccountIdentity_SuffixRestrictedToValidWindowCount(t *testing.T) {
 	account := directImagesTestAccount()
 	for _, suffix := range []string{"0", "12", "bad\nval", strings.Repeat("9", 100)} {
@@ -276,7 +361,7 @@ func TestBuildOpenAIWSHeadersNamespacesCodexIdentityByOAuthAccount(t *testing.T)
 	c.Set("api_key_id", int64(77))
 	c.Request.Header.Set("x-codex-installation-id", "client-installation")
 	c.Request.Header.Set("thread-id", "client-thread")
-	c.Request.Header.Set("x-codex-window-id", "client-window:0")
+	c.Request.Header.Set("x-codex-window-id", "client-window")
 	c.Request.Header.Set("x-client-request-id", "client-request")
 
 	account11 := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "chatgpt-account-11"}}
@@ -330,7 +415,7 @@ func TestBuildUpstreamRequestNamespacesCodexIdentityByOAuthAccount(t *testing.T)
 		c.Set("api_key", &APIKey{ID: 77})
 		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.144.0")
 		c.Request.Header.Set("x-codex-installation-id", "client-installation")
-		c.Request.Header.Set("x-codex-window-id", "client-window:0")
+		c.Request.Header.Set("x-codex-window-id", "client-window")
 		c.Request.Header.Set("session-id", "client-session")
 		c.Request.Header.Set("thread-id", "client-thread")
 		c.Request.Header.Set("x-client-request-id", "client-request")
