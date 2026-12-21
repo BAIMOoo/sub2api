@@ -532,6 +532,14 @@ func (r *accountRepository) updateLockedAccount(
 	explicitRateSyncEnabled *bool,
 	explicitRateMultiplier *float64,
 ) (*dbent.Account, error) {
+	if policy, ok := service.AccountCredentialsUpdatePolicyFromContext(ctx); ok && policy.NeedsRowLockMerge() {
+		creds, err := lockAndMergeAccountCredentials(ctx, client, account, policy)
+		if err != nil {
+			return nil, err
+		}
+		account.Credentials = creds
+	}
+
 	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, explicitProbeEnabled, explicitRateSyncEnabled)
 	if err != nil {
 		return nil, err
@@ -619,6 +627,45 @@ func (r *accountRepository) updateLockedAccount(
 	builder.SetNillableParentAccountID(account.ParentAccountID)
 
 	return builder.Save(ctx)
+}
+
+func lockAndMergeAccountCredentials(
+	ctx context.Context,
+	client *dbent.Client,
+	account *service.Account,
+	policy service.AccountCredentialsUpdatePolicy,
+) (map[string]any, error) {
+	rows, err := client.QueryContext(ctx, `
+		SELECT credentials
+		FROM accounts
+		WHERE id = $1 AND deleted_at IS NULL
+		FOR NO KEY UPDATE
+	`, account.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, service.ErrAccountNotFound
+	}
+	var rawCredentials []byte
+	if err := rows.Scan(&rawCredentials); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	lockedDBCreds := make(map[string]any)
+	if len(rawCredentials) > 0 && string(rawCredentials) != "null" {
+		if err := json.Unmarshal(rawCredentials, &lockedDBCreds); err != nil {
+			return nil, err
+		}
+	}
+	return service.ApplyAccountCredentialsUpdatePolicyForAccount(account, account.Credentials, lockedDBCreds, policy)
 }
 
 func lockAndMergeAccountProbeExtra(

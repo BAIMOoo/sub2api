@@ -142,23 +142,27 @@ type CreateAccountRequest struct {
 // UpdateAccountRequest represents update account request
 // 使用指针类型来区分"未提供"和"设置为0"
 type UpdateAccountRequest struct {
-	Name                    string         `json:"name"`
-	Notes                   *string        `json:"notes"`
-	Type                    string         `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account"`
-	Credentials             map[string]any `json:"credentials"`
-	Extra                   map[string]any `json:"extra"`
-	ProxyID                 *int64         `json:"proxy_id"`
-	Concurrency             *int           `json:"concurrency"`
-	Priority                *int           `json:"priority"`
-	RateMultiplier          *float64       `json:"rate_multiplier"`
-	LoadFactor              *int           `json:"load_factor"`
-	Status                  string         `json:"status" binding:"omitempty,oneof=active inactive error"`
-	GroupIDs                *[]int64       `json:"group_ids"`
-	ExpiresAt               *int64         `json:"expires_at"`
-	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
-	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
-	RateSyncEnabled         *bool          `json:"upstream_billing_rate_sync_enabled"`
-	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	Name                        string            `json:"name"`
+	Notes                       *string           `json:"notes"`
+	Type                        string            `json:"type" binding:"omitempty,oneof=oauth setup-token apikey upstream bedrock service_account"`
+	Credentials                 map[string]any    `json:"credentials"`
+	Extra                       map[string]any    `json:"extra"`
+	ProxyID                     *int64            `json:"proxy_id"`
+	Concurrency                 *int              `json:"concurrency"`
+	Priority                    *int              `json:"priority"`
+	RateMultiplier              *float64          `json:"rate_multiplier"`
+	LoadFactor                  *int              `json:"load_factor"`
+	Status                      string            `json:"status" binding:"omitempty,oneof=active inactive error"`
+	GroupIDs                    *[]int64          `json:"group_ids"`
+	ExpiresAt                   *int64            `json:"expires_at"`
+	AutoPauseOnExpired          *bool             `json:"auto_pause_on_expired"`
+	ProbeEnabled                *bool             `json:"upstream_billing_probe_enabled"`
+	RateSyncEnabled             *bool             `json:"upstream_billing_rate_sync_enabled"`
+	ConfirmMixedChannelRisk     *bool             `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	PreserveModelMapping        *bool             `json:"preserve_model_mapping"`
+	PreserveCompactModelMapping *bool             `json:"preserve_compact_model_mapping"`
+	AppendModelMappings         map[string]string `json:"append_model_mappings"`
+	DeleteCredentialKeys        []string          `json:"delete_credential_keys"`
 }
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
@@ -1177,25 +1181,31 @@ func (h *AccountHandler) Update(c *gin.Context) {
 
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
+	preserveModelMapping := req.PreserveModelMapping != nil && *req.PreserveModelMapping
+	preserveCompactModelMapping := req.PreserveCompactModelMapping != nil && *req.PreserveCompactModelMapping
 
 	account, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
-		Name:                  req.Name,
-		Notes:                 req.Notes,
-		Type:                  req.Type,
-		Credentials:           req.Credentials,
-		Extra:                 req.Extra,
-		ProxyID:               req.ProxyID,
-		Concurrency:           req.Concurrency, // 指针类型，nil 表示未提供
-		Priority:              req.Priority,    // 指针类型，nil 表示未提供
-		RateMultiplier:        req.RateMultiplier,
-		LoadFactor:            req.LoadFactor,
-		Status:                req.Status,
-		GroupIDs:              req.GroupIDs,
-		ExpiresAt:             req.ExpiresAt,
-		AutoPauseOnExpired:    req.AutoPauseOnExpired,
-		ProbeEnabled:          req.ProbeEnabled,
-		RateSyncEnabled:       req.RateSyncEnabled,
-		SkipMixedChannelCheck: skipCheck,
+		Name:                        req.Name,
+		Notes:                       req.Notes,
+		Type:                        req.Type,
+		Credentials:                 req.Credentials,
+		Extra:                       req.Extra,
+		ProxyID:                     req.ProxyID,
+		Concurrency:                 req.Concurrency, // 指针类型，nil 表示未提供
+		Priority:                    req.Priority,    // 指针类型，nil 表示未提供
+		RateMultiplier:              req.RateMultiplier,
+		LoadFactor:                  req.LoadFactor,
+		Status:                      req.Status,
+		GroupIDs:                    req.GroupIDs,
+		ExpiresAt:                   req.ExpiresAt,
+		AutoPauseOnExpired:          req.AutoPauseOnExpired,
+		ProbeEnabled:                req.ProbeEnabled,
+		RateSyncEnabled:             req.RateSyncEnabled,
+		SkipMixedChannelCheck:       skipCheck,
+		PreserveModelMapping:        preserveModelMapping,
+		PreserveCompactModelMapping: preserveCompactModelMapping,
+		AppendModelMappings:         req.AppendModelMappings,
+		DeleteCredentialKeys:        req.DeleteCredentialKeys,
 	})
 	if err != nil {
 		// 检查是否为混合渠道错误
@@ -1472,7 +1482,9 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 		// 如果 project_id 获取失败，更新凭证但不标记为 error
 		if tokenInfo.ProjectIDMissing {
 			updatedAccount, updateErr := h.adminService.UpdateAccount(ctx, account.ID, &service.UpdateAccountInput{
-				Credentials: newCredentials,
+				Credentials:                 cloneCredentialsWithoutModelMappings(newCredentials),
+				PreserveModelMapping:        true,
+				PreserveCompactModelMapping: true,
 			})
 			if updateErr != nil {
 				return nil, "", fmt.Errorf("failed to update credentials: %w", updateErr)
@@ -1530,7 +1542,9 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 	}
 
 	updatedAccount, err := h.adminService.UpdateAccount(ctx, account.ID, &service.UpdateAccountInput{
-		Credentials: newCredentials,
+		Credentials:                 cloneCredentialsWithoutModelMappings(newCredentials),
+		PreserveModelMapping:        true,
+		PreserveCompactModelMapping: true,
 	})
 	if err != nil {
 		return nil, "", err
@@ -1644,13 +1658,23 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 	// Re-auth only returns authentication fields. Preserve account configuration
 	// stored alongside them (for example model_mapping), while allowing the new
 	// OAuth values to replace their existing counterparts.
+	_, hasIncomingModelMapping := req.Credentials["model_mapping"]
+	_, hasIncomingCompactModelMapping := req.Credentials["compact_model_mapping"]
 	req.Credentials = service.MergeCredentials(existing.Credentials, req.Credentials)
 	// Drop SSO/password residue; re-auth must leave only OAuth tokens on disk.
 	req.Credentials = service.SanitizeStoredCredentials(existing.Platform, req.Credentials)
+	if !hasIncomingModelMapping {
+		delete(req.Credentials, "model_mapping")
+	}
+	if !hasIncomingCompactModelMapping {
+		delete(req.Credentials, "compact_model_mapping")
+	}
 
 	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, &service.UpdateAccountInput{
-		Type:        req.Type,
-		Credentials: req.Credentials,
+		Type:                        req.Type,
+		Credentials:                 req.Credentials,
+		PreserveModelMapping:        !hasIncomingModelMapping,
+		PreserveCompactModelMapping: !hasIncomingCompactModelMapping,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -2268,11 +2292,9 @@ func (h *AccountHandler) BatchUpdateCredentials(c *gin.Context) {
 			response.Error(c, 404, fmt.Sprintf("Account %d not found", accountID))
 			return
 		}
-		if account.Credentials == nil {
-			account.Credentials = make(map[string]any)
-		}
-		account.Credentials[req.Field] = req.Value
-		updates = append(updates, accountUpdate{ID: accountID, Credentials: account.Credentials})
+		creds := cloneCredentialsWithoutModelMappings(account.Credentials)
+		creds[req.Field] = req.Value
+		updates = append(updates, accountUpdate{ID: accountID, Credentials: creds})
 	}
 
 	// 阶段二：依次更新，返回每个账号的成功/失败明细，便于调用方重试
@@ -2282,7 +2304,11 @@ func (h *AccountHandler) BatchUpdateCredentials(c *gin.Context) {
 	failedIDs := make([]int64, 0, len(updates))
 	results := make([]gin.H, 0, len(updates))
 	for _, u := range updates {
-		updateInput := &service.UpdateAccountInput{Credentials: u.Credentials}
+		updateInput := &service.UpdateAccountInput{
+			Credentials:                 u.Credentials,
+			PreserveModelMapping:        true,
+			PreserveCompactModelMapping: true,
+		}
 		if _, err := h.adminService.UpdateAccount(ctx, u.ID, updateInput); err != nil {
 			failed++
 			failedIDs = append(failedIDs, u.ID)
@@ -3240,8 +3266,10 @@ func (h *AccountHandler) RefreshTier(c *gin.Context) {
 	}
 
 	_, updateErr := h.adminService.UpdateAccount(ctx, accountID, &service.UpdateAccountInput{
-		Credentials: creds,
-		Extra:       extra,
+		Credentials:                 cloneCredentialsWithoutModelMappings(creds),
+		Extra:                       extra,
+		PreserveModelMapping:        true,
+		PreserveCompactModelMapping: true,
 	})
 	if updateErr != nil {
 		response.ErrorFrom(c, updateErr)
@@ -3332,8 +3360,10 @@ func (h *AccountHandler) BatchRefreshTier(c *gin.Context) {
 			}
 
 			_, updateErr := h.adminService.UpdateAccount(gctx, acc.ID, &service.UpdateAccountInput{
-				Credentials: creds,
-				Extra:       extra,
+				Credentials:                 cloneCredentialsWithoutModelMappings(creds),
+				Extra:                       extra,
+				PreserveModelMapping:        true,
+				PreserveCompactModelMapping: true,
 			})
 
 			mu.Lock()
@@ -3390,4 +3420,15 @@ func sanitizeExtraBaseRPM(extra map[string]any) {
 		v = 10000
 	}
 	extra["base_rpm"] = v
+}
+
+func cloneCredentialsWithoutModelMappings(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		if k == "model_mapping" || k == "compact_model_mapping" {
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }

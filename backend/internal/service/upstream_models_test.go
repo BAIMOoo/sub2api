@@ -1326,10 +1326,30 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 		}
 	})
 
-	t.Run("partial metadata preserves mappings and server metadata", func(t *testing.T) {
+	t.Run("partial metadata preserves mappings and existing server metadata across repeated syncs", func(t *testing.T) {
+		existingMeta := map[string]any{
+			"source": "upstream",
+			"models": map[string]any{
+				"gpt-5.4": map[string]any{
+					"id":             "gpt-5.4",
+					"display_name":   "GPT-5.4 Existing",
+					"context_window": 200000,
+				},
+			},
+		}
 		repo := &upstreamModelMetadataRepoStub{accountID: 302}
 		upstream := &httpUpstreamRecorder{
 			responses: []*http.Response{
+				{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"},{"slug":"gpt-unlisted-text"}]}`)),
+				},
+				{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(registryPayload)),
+				},
 				{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -1353,21 +1373,27 @@ func TestSyncUpstreamModelCatalogPreservesAllSevenGPTImageMappingsAndAliases(t *
 				"access_token":  "tok",
 				"model_mapping": cloneMappings(),
 			},
-			Extra: map[string]any{},
+			Extra: map[string]any{
+				UpstreamModelMetadataExtraKey: existingMeta,
+			},
 		}
 
-		catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
-		require.NoError(t, err)
-		require.Equal(t, initialMappings, account.Credentials["model_mapping"])
-		require.NotEmpty(t, catalog.Warnings)
-		require.Equal(t, UpstreamModelMetadataPartialCode, catalog.Warnings[0].Code)
-		require.NotNil(t, repo.updates)
-		encoded, err := json.Marshal(repo.updates[UpstreamModelMetadataExtraKey])
-		require.NoError(t, err)
-		var snapshot UpstreamModelMetadataSnapshot
-		require.NoError(t, json.Unmarshal(encoded, &snapshot))
-		require.Contains(t, snapshot.Models, "gpt-6-astra")
-		require.Contains(t, snapshot.Models, "gpt-5.4")
+		for attempt := 0; attempt < 2; attempt++ {
+			catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, initialMappings, account.Credentials["model_mapping"])
+			require.NotEmpty(t, catalog.Warnings)
+			require.Equal(t, UpstreamModelMetadataPartialCode, catalog.Warnings[0].Code)
+			require.NotNil(t, repo.updates)
+			encoded, err := json.Marshal(repo.updates[UpstreamModelMetadataExtraKey])
+			require.NoError(t, err)
+			var snapshot UpstreamModelMetadataSnapshot
+			require.NoError(t, json.Unmarshal(encoded, &snapshot))
+			require.Contains(t, snapshot.Models, "gpt-6-astra")
+			require.Contains(t, snapshot.Models, "gpt-5.4")
+			require.Equal(t, int64(200000), snapshot.Models["gpt-5.4"].ContextWindow)
+			account.Extra[UpstreamModelMetadataExtraKey] = repo.updates[UpstreamModelMetadataExtraKey]
+		}
 	})
 
 	t.Run("empty catalog and upstream failure preserve mappings and existing metadata", func(t *testing.T) {

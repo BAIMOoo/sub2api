@@ -638,6 +638,18 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	wasOveragesEnabled := account.IsOveragesEnabled()
 
+	deleteCredentialKeys, deleteKeySet, err := normalizeDeleteCredentialKeys(account, input.DeleteCredentialKeys)
+	if err != nil {
+		return nil, err
+	}
+	appendModelMappings, err := normalizeAppendModelMappings(input.AppendModelMappings)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateModelMappingUpdateIntent(input, deleteKeySet, appendModelMappings); err != nil {
+		return nil, err
+	}
+
 	if input.Name != "" {
 		account.Name = input.Name
 	}
@@ -647,32 +659,70 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.Notes != nil {
 		account.Notes = normalizeAccountNotes(input.Notes)
 	}
-	if account.IsCredentialShadow() && input.Credentials != nil {
-		if len(input.Credentials) == 0 {
+	var credentialsPolicy AccountCredentialsUpdatePolicy
+	if account.IsCredentialShadow() {
+		if input.Credentials != nil && len(input.Credentials) == 0 &&
+			!input.PreserveModelMapping && !input.PreserveCompactModelMapping &&
+			len(appendModelMappings) == 0 && len(deleteCredentialKeys) == 0 {
 			account.Credentials = sanitizeSparkShadowCredentials(input.Credentials)
+		} else if len(input.Credentials) == 0 {
+			credentialsPolicy = AccountCredentialsUpdatePolicy{
+				KeepExistingCredentials:     true,
+				PreserveModelMapping:        input.PreserveModelMapping,
+				PreserveCompactModelMapping: input.PreserveCompactModelMapping,
+				AppendModelMappings:         appendModelMappings,
+				DeleteCredentialKeys:        deleteCredentialKeys,
+			}
+			account.Credentials, err = ApplyAccountCredentialsUpdatePolicyForAccount(account, account.Credentials, account.Credentials, credentialsPolicy)
+			if err != nil {
+				return nil, err
+			}
 		} else {
 			prevShadowCredentials := account.Credentials
 			nextShadow := sanitizeSparkShadowCredentials(input.Credentials)
-			mergePreservingOmittedModelMappings(prevShadowCredentials, input.Credentials, nextShadow)
-			account.Credentials = nextShadow
+			stripEmptyExplicitModelMappings(input.Credentials, nextShadow)
+			credentialsPolicy = AccountCredentialsUpdatePolicy{
+				PreserveModelMapping:        input.PreserveModelMapping,
+				PreserveCompactModelMapping: input.PreserveCompactModelMapping,
+				AppendModelMappings:         appendModelMappings,
+				DeleteCredentialKeys:        deleteCredentialKeys,
+			}
+			account.Credentials, err = ApplyAccountCredentialsUpdatePolicyForAccount(account, nextShadow, prevShadowCredentials, credentialsPolicy)
+			if err != nil {
+				return nil, err
+			}
 		}
-	} else if len(input.Credentials) > 0 {
+	} else if len(input.Credentials) == 0 {
+		credentialsPolicy = AccountCredentialsUpdatePolicy{
+			KeepExistingCredentials:     true,
+			PreserveModelMapping:        input.PreserveModelMapping,
+			PreserveCompactModelMapping: input.PreserveCompactModelMapping,
+			AppendModelMappings:         appendModelMappings,
+			DeleteCredentialKeys:        deleteCredentialKeys,
+		}
+		account.Credentials, err = ApplyAccountCredentialsUpdatePolicyForAccount(account, account.Credentials, account.Credentials, credentialsPolicy)
+		if err != nil {
+			return nil, err
+		}
+	} else {
 		previousCredentials := account.Credentials
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
-		account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
-		// 未传入 model_mapping / compact_model_mapping 时保留库中现值，避免部分凭据编辑或旧快照回写误清；
-		// 显式传入空 map 或 nil 则清空该键，显式传入非空映射则整体替换（允许单条删除）。
-		mergePreservingOmittedModelMappings(previousCredentials, input.Credentials, account.Credentials)
-		// 校验并规范化请求头覆写配置（header 名小写化、格式检查）
-		if err := NormalizeHeaderOverrideCredentials(account.Credentials); err != nil {
+		// 既有全对象 PUT 省略 model_mapping/compact_model_mapping 时按原契约删除；
+		// 仅在显式携带 Preserve*/AppendModelMappings/DeleteCredentialKeys 意图时才保留或原子合入。
+		baseCredentials := MergePreservingSensitiveCreds(previousCredentials, input.Credentials)
+		stripEmptyExplicitModelMappings(input.Credentials, baseCredentials)
+		credentialsPolicy = AccountCredentialsUpdatePolicy{
+			PreserveModelMapping:        input.PreserveModelMapping,
+			PreserveCompactModelMapping: input.PreserveCompactModelMapping,
+			AppendModelMappings:         appendModelMappings,
+			DeleteCredentialKeys:        deleteCredentialKeys,
+			ExplicitSensitiveKeys:       extractExplicitSensitiveCredentialKeys(input.Credentials),
+		}
+		account.Credentials, err = ApplyAccountCredentialsUpdatePolicyForAccount(account, baseCredentials, previousCredentials, credentialsPolicy)
+		if err != nil {
 			return nil, err
 		}
-		if err := NormalizeProtocolRulesCredentials(account.Credentials); err != nil {
-			return nil, err
-		}
-		// Strip SSO/password residue that must never sit next to OAuth tokens.
-		account.Credentials = SanitizeStoredCredentials(account.Platform, account.Credentials)
 	}
 	// Extra 使用 map：需要区分“未提供(nil)”与“显式清空({})”。
 	// 关闭配额限制时前端会删除 quota_* 键并提交 extra:{}，此时也必须落库。
@@ -879,6 +929,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
+	writeCtx := ctx
+	if credentialsPolicy.NeedsRowLockMerge() {
+		writeCtx = WithAccountCredentialsUpdatePolicy(ctx, credentialsPolicy)
+	}
+
 	billingSettingsAppliedAtomically := false
 	updater := s.accountBillingRepo
 	if updater == nil {
@@ -889,7 +944,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	if updater != nil {
 		if err := updater.UpdateWithAccountBillingSettings(
-			ctx,
+			writeCtx,
 			account,
 			requestedProbeEnabledUpdate,
 			requestedRateSyncEnabledUpdate,
@@ -900,7 +955,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		billingSettingsAppliedAtomically = true
 	}
 	if !billingSettingsAppliedAtomically {
-		if err := s.accountRepo.Update(ctx, account); err != nil {
+		if err := s.accountRepo.Update(writeCtx, account); err != nil {
 			return nil, err
 		}
 		if (requestedProbeEnabledUpdate != nil || requestedRateSyncEnabledUpdate != nil) &&
@@ -1834,22 +1889,237 @@ func (s *adminServiceImpl) ForceAntigravityPrivacy(ctx context.Context, account 
 	return mode
 }
 
-func mergePreservingOmittedModelMappings(prev, incoming, out map[string]any) {
+func normalizeDeleteCredentialKeys(account *Account, rawKeys []string) ([]string, map[string]bool, error) {
+	if len(rawKeys) == 0 {
+		return nil, nil, nil
+	}
+	out := make([]string, 0, len(rawKeys))
+	seen := make(map[string]bool, len(rawKeys))
+	for _, rawKey := range rawKeys {
+		key := strings.TrimSpace(rawKey)
+		if key == "" {
+			return nil, nil, infraerrors.BadRequest("INVALID_DELETE_CREDENTIAL_KEY", "delete_credential_keys cannot contain empty key")
+		}
+		if IsSensitiveCredentialKey(key) {
+			return nil, nil, infraerrors.BadRequest("INVALID_DELETE_CREDENTIAL_KEY", fmt.Sprintf("cannot delete sensitive credential key %q", key))
+		}
+		if account != nil && account.IsCredentialShadow() {
+			if _, ok := sparkShadowAllowedCredentialKeys[key]; !ok {
+				return nil, nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_NO_CREDENTIALS",
+					"spark shadow accounts do not hold auth credentials; only model mapping can be configured on the shadow account")
+			}
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, key)
+	}
+	return out, seen, nil
+}
+
+func normalizeAppendModelMappings(raw map[string]string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for rawFrom, rawTo := range raw {
+		from := strings.TrimSpace(rawFrom)
+		to := strings.TrimSpace(rawTo)
+		if from == "" || to == "" {
+			return nil, infraerrors.BadRequest("INVALID_MODEL_MAPPING", "append_model_mappings entries must have non-empty source and target")
+		}
+		if strings.Contains(to, "*") {
+			return nil, infraerrors.BadRequest("INVALID_MODEL_MAPPING", "append_model_mappings target cannot contain wildcard")
+		}
+		if strings.Contains(from, "*") && (from == "*" || strings.Count(from, "*") > 1 || !strings.HasSuffix(from, "*")) {
+			return nil, infraerrors.BadRequest("INVALID_MODEL_MAPPING", "append_model_mappings source has invalid wildcard pattern")
+		}
+		out[from] = to
+	}
+	return out, nil
+}
+
+func validateModelMappingUpdateIntent(input *UpdateAccountInput, deleteKeySet map[string]bool, appendMappings map[string]string) error {
+	_, hasIncomingModelMapping := input.Credentials["model_mapping"]
+	_, hasIncomingCompactModelMapping := input.Credentials["compact_model_mapping"]
+	if input.PreserveModelMapping && hasIncomingModelMapping {
+		return infraerrors.BadRequest("CONFLICTING_MODEL_MAPPING_UPDATE", "preserve_model_mapping cannot be combined with credentials.model_mapping")
+	}
+	if input.PreserveCompactModelMapping && hasIncomingCompactModelMapping {
+		return infraerrors.BadRequest("CONFLICTING_MODEL_MAPPING_UPDATE", "preserve_compact_model_mapping cannot be combined with credentials.compact_model_mapping")
+	}
+	if len(appendMappings) > 0 && hasIncomingModelMapping {
+		return infraerrors.BadRequest("CONFLICTING_MODEL_MAPPING_UPDATE", "append_model_mappings cannot be combined with credentials.model_mapping")
+	}
+	if deleteKeySet["model_mapping"] && (hasIncomingModelMapping || input.PreserveModelMapping || len(appendMappings) > 0) {
+		return infraerrors.BadRequest("CONFLICTING_MODEL_MAPPING_UPDATE", "delete_credential_keys for model_mapping conflicts with model_mapping update flags")
+	}
+	if deleteKeySet["compact_model_mapping"] && (hasIncomingCompactModelMapping || input.PreserveCompactModelMapping) {
+		return infraerrors.BadRequest("CONFLICTING_MODEL_MAPPING_UPDATE", "delete_credential_keys for compact_model_mapping conflicts with compact_model_mapping update flags")
+	}
+	return nil
+}
+
+func extractExplicitSensitiveCredentialKeys(incoming map[string]any) map[string]struct{} {
+	if len(incoming) == 0 {
+		return nil
+	}
+	var explicit map[string]struct{}
+	for _, key := range SensitiveCredentialKeys {
+		if _, exists := incoming[key]; exists {
+			if explicit == nil {
+				explicit = make(map[string]struct{})
+			}
+			explicit[key] = struct{}{}
+		}
+	}
+	return explicit
+}
+
+func stripEmptyExplicitModelMappings(incoming, out map[string]any) {
 	if out == nil {
 		return
 	}
 	for _, key := range []string{"model_mapping", "compact_model_mapping"} {
-		val, hasIncoming := incoming[key]
-		if !hasIncoming {
-			if prevVal, hasPrev := prev[key]; hasPrev {
-				out[key] = prevVal
-			}
-			continue
-		}
-		if isEmptyModelMappingCredentialValue(val) {
+		if val, hasIncoming := incoming[key]; hasIncoming && isEmptyModelMappingCredentialValue(val) {
 			delete(out, key)
 		}
 	}
+}
+
+// ApplyAccountCredentialsUpdatePolicy merges explicit credential preservation,
+// deletion, and incremental model_mapping append intent against the locked DB row.
+func ApplyAccountCredentialsUpdatePolicy(baseCreds, lockedDBCreds map[string]any, policy AccountCredentialsUpdatePolicy) map[string]any {
+	var out map[string]any
+	if policy.KeepExistingCredentials {
+		out = cloneCredentialMapDeep(lockedDBCreds)
+	} else {
+		out = cloneCredentialMapDeep(baseCreds)
+		// Preserve concurrently rotated sensitive credentials from lockedDBCreds
+		// unless explicitly provided by this request.
+		for _, key := range SensitiveCredentialKeys {
+			if _, isExplicit := policy.ExplicitSensitiveKeys[key]; isExplicit {
+				continue
+			}
+			if dbVal, ok := lockedDBCreds[key]; ok {
+				out[key] = deepCloneCredentialValue(dbVal)
+			}
+		}
+	}
+
+	for _, key := range policy.DeleteCredentialKeys {
+		delete(out, key)
+	}
+
+	if !policy.KeepExistingCredentials {
+		if policy.PreserveModelMapping || len(policy.AppendModelMappings) > 0 {
+			delete(out, "model_mapping")
+			if dbVal, ok := lockedDBCreds["model_mapping"]; ok {
+				out["model_mapping"] = deepCloneCredentialValue(dbVal)
+			}
+		}
+		if policy.PreserveCompactModelMapping {
+			delete(out, "compact_model_mapping")
+			if dbVal, ok := lockedDBCreds["compact_model_mapping"]; ok {
+				out["compact_model_mapping"] = deepCloneCredentialValue(dbVal)
+			}
+		}
+	}
+
+	if len(policy.AppendModelMappings) > 0 {
+		mergedMapping := cloneStringAnyMap(out["model_mapping"])
+		for from, to := range policy.AppendModelMappings {
+			if _, exists := mergedMapping[from]; !exists {
+				mergedMapping[from] = to
+			}
+		}
+		if len(mergedMapping) > 0 {
+			out["model_mapping"] = mergedMapping
+		}
+	}
+
+	return out
+}
+
+// ApplyAccountCredentialsUpdatePolicyForAccount applies credential merge policy
+// and enforces account-type normalization and sanitization invariants.
+func ApplyAccountCredentialsUpdatePolicyForAccount(
+	account *Account,
+	baseCreds map[string]any,
+	lockedDBCreds map[string]any,
+	policy AccountCredentialsUpdatePolicy,
+) (map[string]any, error) {
+	merged := ApplyAccountCredentialsUpdatePolicy(baseCreds, lockedDBCreds, policy)
+	if account != nil && account.IsCredentialShadow() {
+		return sanitizeSparkShadowCredentials(merged), nil
+	}
+	if !policy.KeepExistingCredentials || len(policy.DeleteCredentialKeys) > 0 || len(policy.AppendModelMappings) > 0 {
+		if err := NormalizeHeaderOverrideCredentials(merged); err != nil {
+			return nil, err
+		}
+		if err := NormalizeProtocolRulesCredentials(merged); err != nil {
+			return nil, err
+		}
+		platform := ""
+		if account != nil {
+			platform = account.Platform
+		}
+		merged = SanitizeStoredCredentials(platform, merged)
+	}
+	return merged, nil
+}
+
+func cloneCredentialMapDeep(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = deepCloneCredentialValue(v)
+	}
+	return out
+}
+
+func deepCloneCredentialValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, val := range typed {
+			out[k] = deepCloneCredentialValue(val)
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]any, len(typed))
+		for k, val := range typed {
+			out[k] = val
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, val := range typed {
+			out[i] = deepCloneCredentialValue(val)
+		}
+		return out
+	case []string:
+		out := make([]string, len(typed))
+		copy(out, typed)
+		return out
+	default:
+		return v
+	}
+}
+
+func cloneStringAnyMap(raw any) map[string]any {
+	out := make(map[string]any)
+	switch typed := raw.(type) {
+	case map[string]any:
+		for k, v := range typed {
+			out[k] = deepCloneCredentialValue(v)
+		}
+	case map[string]string:
+		for k, v := range typed {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func isEmptyModelMappingCredentialValue(raw any) bool {

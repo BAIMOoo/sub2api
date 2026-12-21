@@ -437,24 +437,65 @@ type ShadowOptions struct {
 }
 
 type UpdateAccountInput struct {
-	ProxyMode             string // 受限写入在验权后选择代理。
-	Name                  string
-	Notes                 *string
-	Type                  string // Account type: oauth, setup-token, apikey
-	Credentials           map[string]any
-	Extra                 map[string]any
-	ProxyID               *int64
-	Concurrency           *int     // 使用指针区分"未提供"和"设置为0"
-	Priority              *int     // 使用指针区分"未提供"和"设置为0"
-	RateMultiplier        *float64 // 账号计费倍率（>=0，允许 0）
-	LoadFactor            *int
-	Status                string
-	GroupIDs              *[]int64
-	ExpiresAt             *int64
-	AutoPauseOnExpired    *bool
-	ProbeEnabled          *bool
-	RateSyncEnabled       *bool
-	SkipMixedChannelCheck bool // 跳过混合渠道检查（用户已确认风险）
+	ProxyMode                   string // 受限写入在验权后选择代理。
+	Name                        string
+	Notes                       *string
+	Type                        string // Account type: oauth, setup-token, apikey
+	Credentials                 map[string]any
+	Extra                       map[string]any
+	ProxyID                     *int64
+	Concurrency                 *int     // 使用指针区分"未提供"和"设置为0"
+	Priority                    *int     // 使用指针区分"未提供"和"设置为0"
+	RateMultiplier              *float64 // 账号计费倍率（>=0，允许 0）
+	LoadFactor                  *int
+	Status                      string
+	GroupIDs                    *[]int64
+	ExpiresAt                   *int64
+	AutoPauseOnExpired          *bool
+	ProbeEnabled                *bool
+	RateSyncEnabled             *bool
+	SkipMixedChannelCheck       bool // 跳过混合渠道检查（用户已确认风险）
+	PreserveModelMapping        bool // 显式保留库中最新 credentials.model_mapping（行锁原子合入）
+	PreserveCompactModelMapping bool // 显式保留库中最新 credentials.compact_model_mapping（行锁原子合入）
+	AppendModelMappings         map[string]string
+	DeleteCredentialKeys        []string
+}
+
+// AccountCredentialsUpdatePolicy conveys explicit credential persistence intent
+// from AdminService.UpdateAccount into the repository's row-locked update transaction.
+type AccountCredentialsUpdatePolicy struct {
+	KeepExistingCredentials     bool
+	PreserveModelMapping        bool
+	PreserveCompactModelMapping bool
+	AppendModelMappings         map[string]string
+	DeleteCredentialKeys        []string
+	ExplicitSensitiveKeys       map[string]struct{}
+}
+
+func (p AccountCredentialsUpdatePolicy) NeedsRowLockMerge() bool {
+	return p.KeepExistingCredentials ||
+		p.PreserveModelMapping ||
+		p.PreserveCompactModelMapping ||
+		len(p.AppendModelMappings) > 0 ||
+		len(p.DeleteCredentialKeys) > 0
+}
+
+type accountCredentialsUpdatePolicyContextKey struct{}
+
+// WithAccountCredentialsUpdatePolicy attaches an explicit credential update policy
+// to ctx for the repository's row-locked account update path.
+func WithAccountCredentialsUpdatePolicy(ctx context.Context, policy AccountCredentialsUpdatePolicy) context.Context {
+	return context.WithValue(ctx, accountCredentialsUpdatePolicyContextKey{}, policy)
+}
+
+// AccountCredentialsUpdatePolicyFromContext extracts an explicit credential update
+// policy attached by AdminService.UpdateAccount, if any.
+func AccountCredentialsUpdatePolicyFromContext(ctx context.Context) (AccountCredentialsUpdatePolicy, bool) {
+	if ctx == nil {
+		return AccountCredentialsUpdatePolicy{}, false
+	}
+	policy, ok := ctx.Value(accountCredentialsUpdatePolicyContextKey{}).(AccountCredentialsUpdatePolicy)
+	return policy, ok
 }
 
 // BulkUpdateAccountsInput describes the payload for bulk updating accounts.

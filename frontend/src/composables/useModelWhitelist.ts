@@ -628,7 +628,7 @@ export function buildModelMappingObject(
 
   if (mode === 'whitelist' || mode === 'combined') {
     for (const model of allowedModels) {
-      const normalizedModel = model.trim()
+      const normalizedModel = typeof model === 'string' ? model.trim() : ''
       if (!normalizedModel) continue
       // whitelist 模式的本意是"精确模型列表"，如果用户输入了通配符（如 claude-*），
       // 写入 model_mapping 会导致 GetMappedModel() 把真实模型映射成 "claude-*"，从而转发失败。
@@ -641,8 +641,8 @@ export function buildModelMappingObject(
 
   if (mode === 'mapping' || mode === 'combined') {
     for (const m of modelMappings) {
-      const from = m.from.trim()
-      const to = m.to.trim()
+      const from = typeof m?.from === 'string' ? m.from.trim() : ''
+      const to = typeof m?.to === 'string' ? m.to.trim() : ''
       if (!from || !to) continue
       // 校验通配符格式：* 只能放在末尾
       if (!isValidWildcardPattern(from)) {

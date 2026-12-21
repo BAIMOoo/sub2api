@@ -673,7 +673,27 @@ describe('ModelWhitelistSelector', () => {
       await flushPromises()
 
       expect(wrapper.emitted('update:modelValue')).toEqual([[expectedEmitted]])
+      expect(wrapper.emitted('upstream-models-added')).toEqual([[response.models]])
       expect(wrapper.emitted('update:modelMappings')).toBeUndefined()
+    })
+
+    it('does not emit upstream-models-added on repeat sync when no new models are discovered', async () => {
+      syncUpstreamModels.mockResolvedValue({
+        models: ['gpt-image-1'],
+        source: 'upstream',
+        warnings: []
+      })
+      const wrapper = mountSelector({
+        platform: 'openai',
+        accountId: 90,
+        modelValue: [...gptImageModels],
+        modelMappings: imageAliases
+      })
+
+      await syncButton(wrapper).trigger('click')
+      await flushPromises()
+      expect(wrapper.emitted('upstream-models-added')).toBeUndefined()
+      expect(wrapper.emitted('update:modelValue')).toEqual([[gptImageModels]])
     })
 
     it('preserves all 7 gpt-image-* models and aliases when sync returns empty catalog or fails', async () => {

@@ -365,6 +365,7 @@
               :platform="account?.platform || 'anthropic'"
               :account-id="account?.id"
               :show-sync-button="account.platform !== 'grok' || !account.id"
+              @upstream-models-added="handleUpstreamModelsAdded"
               @upstream-sync-finished="refreshGrokDiagnostics"
             />
 
@@ -961,6 +962,7 @@
             :platform="account?.platform || 'anthropic'"
             :account-id="account?.id"
             :show-sync-button="account.platform !== 'grok' || !account.id"
+            @upstream-models-added="handleUpstreamModelsAdded"
             @upstream-sync-finished="refreshGrokDiagnostics"
           />
 
@@ -1228,7 +1230,7 @@
 
           <!-- Whitelist Mode -->
           <div v-if="modelRestrictionMode === 'whitelist'">
-            <ModelWhitelistSelector v-model="allowedModels" :model-mappings="modelMappings" :platform="account?.platform || 'anthropic'" :account-id="account?.id" />
+            <ModelWhitelistSelector v-model="allowedModels" :model-mappings="modelMappings" :platform="account?.platform || 'anthropic'" :account-id="account?.id" @upstream-models-added="handleUpstreamModelsAdded" />
             <p class="text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
               <span v-if="allowedModels.length === 0 && modelMappings.length === 0">{{
@@ -1450,7 +1452,7 @@
 
           <!-- Whitelist Mode -->
           <div v-if="modelRestrictionMode === 'whitelist'">
-            <ModelWhitelistSelector v-model="allowedModels" :model-mappings="modelMappings" platform="anthropic" />
+            <ModelWhitelistSelector v-model="allowedModels" :model-mappings="modelMappings" platform="anthropic" @upstream-models-added="handleUpstreamModelsAdded" />
             <p class="text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
               <span v-if="allowedModels.length === 0 && modelMappings.length === 0">{{ t('admin.accounts.supportsAllModels') }}</span>
@@ -4590,8 +4592,95 @@ const loadModelRestrictionFromMapping = (rawMapping?: Record<string, unknown>) =
 const buildModelRestrictionMapping = () =>
   buildModelMappingObject('combined', allowedModels.value, modelMappings.value)
 
-const initialModelMappingSnapshot = ref<string>('')
+const initialModelMappingMap = ref<Record<string, string> | null>(null)
+const hasLegacyAntigravityModelWhitelist = ref(false)
 const initialCompactModelMappingSnapshot = ref<string>('')
+const initialCompactHasInvalidEntries = ref(false)
+const initialCompactRowCount = ref(0)
+const syncAppendedModelIds = ref<Set<string>>(new Set())
+
+interface MappingSubmitIntent {
+  preserveModelMapping: boolean
+  preserveCompactModelMapping: boolean
+  appendModelMappings?: Record<string, string>
+}
+
+interface SyncedFormBaseline {
+  name: string
+  notes: string
+  proxy_id: number | null
+  concurrency: number
+  load_factor: number | null
+  priority: number
+  rate_multiplier: number
+  status: 'active' | 'inactive' | 'error'
+  group_ids_key: string
+  expires_at: number | null
+  autoPauseOnExpired: boolean
+  interceptWarmupRequests: boolean
+  antigravityProjectId: string
+  mixedScheduling: boolean
+  allowOverages: boolean
+  upstreamRequestIdHeader: string
+  openAIImagesUrlToB64JsonEnabled: boolean
+  openAIImageSizeTiersKey: string
+  autoPause5hThreshold: number | null
+  autoPause7dThreshold: number | null
+  autoPause5hDisabled: boolean
+  autoPause7dDisabled: boolean
+  autoResetCreditEnabled: boolean
+  autoResetCredit5hThreshold: number
+  autoResetCredit7dThreshold: number
+  upstreamBillingAutoProbeEnabled: boolean
+  upstreamBillingRateSyncEnabled: boolean
+  openaiPassthroughEnabled: boolean
+  openaiPassthroughModelFilterEnabled: boolean
+  openaiFlattenNamespacesEnabled: boolean
+  openAILongContextBillingEnabled: boolean
+  editPlanType: string
+  openAICompactMode: OpenAICompactMode
+  openAIResponsesMode: OpenAIResponsesMode
+  openAIEndpointCapabilitiesKey: string
+  openaiOAuthResponsesWebSocketV2Mode: OpenAIWSMode
+  openaiAPIKeyResponsesWebSocketV2Mode: OpenAIWSMode
+  codexCLIOnlyEnabled: boolean
+  codexCLIOnlyAppServerEnabled: boolean
+  codexFingerprintMode: CodexFingerprintMode
+  codexImageToolMode: CodexImageToolMode
+  anthropicPassthroughEnabled: boolean
+  anthropicAPIKeyAuthScheme: AnthropicAPIKeyAuthScheme
+  webSearchEmulationMode: string
+  grokOAuthCustomBaseUrlEnabled: boolean
+  grokOAuthBaseUrl: string
+  grokClientToolCacheEnabled: boolean
+  headerOverrideEnabled: boolean
+  headerOverrideRowsKey: string
+  modelMappingFormKey: string
+  compactModelMappingFormKey: string
+}
+
+const syncedFormBaseline = ref<SyncedFormBaseline | null>(null)
+
+const handleUpstreamModelsAdded = (models: string[]) => {
+  for (const model of models) {
+    const trimmed = typeof model === 'string' ? model.trim() : ''
+    if (trimmed) {
+      syncAppendedModelIds.value.add(trimmed)
+    }
+  }
+}
+
+const normalizePersistedModelMapping = (raw: unknown): Record<string, string> | null => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const entries: ModelMapping[] = []
+  for (const [rawFrom, rawTo] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof rawTo !== 'string') continue
+    entries.push({ from: rawFrom, to: rawTo })
+  }
+  return buildModelMappingObject('mapping', [], entries)
+}
 
 const canonicalModelMappingKey = (mapping: Record<string, string> | null): string => {
   if (!mapping) {
@@ -4604,6 +4693,23 @@ const canonicalModelMappingKey = (mapping: Record<string, string> | null): strin
   return JSON.stringify(sorted)
 }
 
+const canonicalizeComparableValue = (value: unknown): unknown => {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeComparableValue)
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      out[key] = canonicalizeComparableValue((value as Record<string, unknown>)[key])
+    }
+    return out
+  }
+  return value
+}
+
+const canonicalRecordKey = (value: unknown): string =>
+  JSON.stringify(canonicalizeComparableValue(value))
+
 const currentCredentialsWithoutStaleModelMappings = (): Record<string, unknown> => {
   const credentials = { ...((props.account?.credentials as Record<string, unknown>) || {}) }
   delete credentials.model_mapping
@@ -4611,23 +4717,62 @@ const currentCredentialsWithoutStaleModelMappings = (): Record<string, unknown> 
   return credentials
 }
 
-const finalizeUpdatedCredentials = (
-  credentials: Record<string, unknown>,
-  previousNonMappingCredentials: Record<string, unknown>
-): Record<string, unknown> | undefined => {
-  if (Object.keys(credentials).length > 0) {
-    return credentials
+type ResolvedModelMappingIntent =
+  | { mode: 'unchanged' }
+  | { mode: 'append'; appended: Record<string, string> }
+  | { mode: 'replace'; mapping: Record<string, string> }
+
+const resolveModelMappingIntent = (
+  currentModelMapping: Record<string, string> | null,
+  antigravity: boolean
+): ResolvedModelMappingIntent => {
+  const initMap = initialModelMappingMap.value ?? {}
+  const currMap = currentModelMapping ?? {}
+  const legacyMigrationPending = antigravity && hasLegacyAntigravityModelWhitelist.value
+
+  if (
+    !legacyMigrationPending &&
+    canonicalModelMappingKey(currentModelMapping) === canonicalModelMappingKey(initialModelMappingMap.value)
+  ) {
+    return { mode: 'unchanged' }
   }
-  const removedNonMappingKey = Object.keys(previousNonMappingCredentials).some(
-    (key) => !(key in credentials)
-  )
-  return removedNonMappingKey ? {} : undefined
+
+  if (!legacyMigrationPending && syncAppendedModelIds.value.size > 0) {
+    let allInitialPreserved = true
+    for (const [key, value] of Object.entries(initMap)) {
+      if (currMap[key] !== value) {
+        allInitialPreserved = false
+        break
+      }
+    }
+    if (allInitialPreserved) {
+      const appended: Record<string, string> = {}
+      let onlySyncAppended = true
+      for (const [key, value] of Object.entries(currMap)) {
+        if (key in initMap) {
+          continue
+        }
+        if (syncAppendedModelIds.value.has(key) && value === key) {
+          appended[key] = value
+        } else {
+          onlySyncAppended = false
+          break
+        }
+      }
+      if (onlySyncAppended && Object.keys(appended).length > 0) {
+        return { mode: 'append', appended }
+      }
+    }
+  }
+
+  return { mode: 'replace', mapping: currMap }
 }
 
-// 只在模型白名单/映射实际发生改动时写入 model_mapping（或显式空 {} 清空），
-// 避免仅编辑无关字段或弹窗持有旧快照时把服务端较新映射整包覆盖/误删。
+// 区分未改映射（显式 preserve）、仅 sync-upstream 追加（显式 append_model_mappings）
+// 与管理员显式整包替换/清空，既保留旧全对象 PUT 契约又避免并发覆盖。
 const applyEditableModelMappingCredentials = (
   credentials: Record<string, unknown>,
+  intent: MappingSubmitIntent,
   options: {
     includeCompact?: boolean
     antigravity?: boolean
@@ -4638,28 +4783,111 @@ const applyEditableModelMappingCredentials = (
     ? buildModelMappingObject('mapping', [], antigravityModelMappings.value)
     : buildModelRestrictionMapping()
   const canApplyModelMapping = !options.respectOpenAIPassthrough || !isOpenAIModelRestrictionDisabled.value
-  const modelMappingDirty =
-    canApplyModelMapping && canonicalModelMappingKey(currentModelMapping) !== initialModelMappingSnapshot.value
 
-  if (modelMappingDirty) {
-    if (options.antigravity) {
-      delete credentials.model_whitelist
-    }
-    credentials.model_mapping = currentModelMapping ?? {}
-  } else {
+  if (!canApplyModelMapping) {
     delete credentials.model_mapping
+    intent.preserveModelMapping = true
+    intent.appendModelMappings = undefined
+  } else {
+    const resolved = resolveModelMappingIntent(currentModelMapping, Boolean(options.antigravity))
+    if (resolved.mode === 'unchanged') {
+      delete credentials.model_mapping
+      intent.preserveModelMapping = true
+      intent.appendModelMappings = undefined
+    } else if (resolved.mode === 'append') {
+      delete credentials.model_mapping
+      intent.preserveModelMapping = false
+      intent.appendModelMappings = resolved.appended
+    } else {
+      if (options.antigravity) {
+        delete credentials.model_whitelist
+      }
+      credentials.model_mapping = resolved.mapping
+      intent.preserveModelMapping = false
+      intent.appendModelMappings = undefined
+    }
   }
 
   if (options.includeCompact) {
     const compactModelMapping = buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
-    const compactDirty = canonicalModelMappingKey(compactModelMapping) !== initialCompactModelMappingSnapshot.value
+    const compactDirty =
+      canonicalModelMappingKey(compactModelMapping) !== initialCompactModelMappingSnapshot.value ||
+      (initialCompactHasInvalidEntries.value && openAICompactModelMappings.value.length !== initialCompactRowCount.value)
     if (compactDirty) {
       credentials.compact_model_mapping = compactModelMapping ?? {}
+      intent.preserveCompactModelMapping = false
     } else {
       delete credentials.compact_model_mapping
+      intent.preserveCompactModelMapping = true
     }
   } else {
     delete credentials.compact_model_mapping
+    intent.preserveCompactModelMapping = true
+  }
+}
+
+const finalizeCredentialsPayload = (
+  updatePayload: Record<string, unknown>,
+  credentials: Record<string, unknown>,
+  previousNonMapping: Record<string, unknown>,
+  intent: MappingSubmitIntent,
+  options: { isSparkShadow: boolean }
+) => {
+  if (intent.appendModelMappings && Object.keys(intent.appendModelMappings).length > 0) {
+    updatePayload.append_model_mappings = intent.appendModelMappings
+  } else {
+    delete updatePayload.append_model_mappings
+  }
+
+  const removedNonMappingKeys = Object.keys(previousNonMapping).filter(
+    (key) => !(key in credentials)
+  )
+
+  if (options.isSparkShadow) {
+    delete updatePayload.delete_credential_keys
+    if (Object.keys(credentials).length > 0) {
+      updatePayload.credentials = credentials
+      if (intent.preserveModelMapping && !('model_mapping' in credentials) && !intent.appendModelMappings) {
+        updatePayload.preserve_model_mapping = true
+      } else {
+        delete updatePayload.preserve_model_mapping
+      }
+      if (intent.preserveCompactModelMapping && !('compact_model_mapping' in credentials)) {
+        updatePayload.preserve_compact_model_mapping = true
+      } else {
+        delete updatePayload.preserve_compact_model_mapping
+      }
+    } else {
+      delete updatePayload.credentials
+      delete updatePayload.preserve_model_mapping
+      delete updatePayload.preserve_compact_model_mapping
+    }
+    return
+  }
+
+  if (Object.keys(credentials).length === 0) {
+    delete updatePayload.credentials
+    delete updatePayload.preserve_model_mapping
+    delete updatePayload.preserve_compact_model_mapping
+    if (removedNonMappingKeys.length > 0) {
+      updatePayload.delete_credential_keys = removedNonMappingKeys
+    } else {
+      delete updatePayload.delete_credential_keys
+    }
+    return
+  }
+
+  updatePayload.credentials = credentials
+  delete updatePayload.delete_credential_keys
+  if (intent.preserveModelMapping && !('model_mapping' in credentials) && !intent.appendModelMappings) {
+    updatePayload.preserve_model_mapping = true
+  } else {
+    delete updatePayload.preserve_model_mapping
+  }
+  if (intent.preserveCompactModelMapping && !('compact_model_mapping' in credentials)) {
+    updatePayload.preserve_compact_model_mapping = true
+  } else {
+    delete updatePayload.preserve_compact_model_mapping
   }
 }
 
@@ -4802,9 +5030,12 @@ const syncFormFromAccount = (newAccount: Account | null) => {
         : 'off')
     }
     const credentials = newAccount.credentials as Record<string, unknown> | undefined
-    const compactMappings = credentials?.compact_model_mapping as Record<string, string> | undefined
-    if (compactMappings && typeof compactMappings === 'object') {
-      openAICompactModelMappings.value = Object.entries(compactMappings).map(([from, to]) => ({ from, to }))
+    const compactMappings = credentials?.compact_model_mapping as Record<string, unknown> | undefined
+    if (compactMappings && typeof compactMappings === 'object' && !Array.isArray(compactMappings)) {
+      openAICompactModelMappings.value = Object.entries(compactMappings).map(([from, to]) => ({
+        from,
+        to: typeof to === 'string' ? to : ''
+      }))
     }
   }
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
@@ -4864,11 +5095,14 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     antigravityWhitelistModels.value = []
 
     // 从 model_mapping 读取映射配置
-    const rawAgMapping = credentials?.model_mapping as Record<string, string> | undefined
-    if (rawAgMapping && typeof rawAgMapping === 'object') {
+    const rawAgMapping = credentials?.model_mapping as Record<string, unknown> | undefined
+    if (rawAgMapping && typeof rawAgMapping === 'object' && !Array.isArray(rawAgMapping)) {
       const entries = Object.entries(rawAgMapping)
       // 无论是白名单样式(key===value)还是真正的映射，都统一转换为映射列表
-      antigravityModelMappings.value = entries.map(([from, to]) => ({ from, to }))
+      antigravityModelMappings.value = entries.map(([from, to]) => ({
+        from,
+        to: typeof to === 'string' ? to : ''
+      }))
     } else {
       // 兼容旧数据：从 model_whitelist 读取，转换为映射格式
       const rawWhitelist = credentials?.model_whitelist
@@ -5107,15 +5341,352 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     customErrorCodesEnabled.value = false
     selectedErrorCodes.value = []
   }
-  initialModelMappingSnapshot.value = canonicalModelMappingKey(
-    newAccount.platform === 'antigravity'
-      ? buildModelMappingObject('mapping', [], antigravityModelMappings.value)
-      : buildModelRestrictionMapping()
+  syncAppendedModelIds.value = new Set()
+  initialModelMappingMap.value = normalizePersistedModelMapping(credentials?.model_mapping)
+  hasLegacyAntigravityModelWhitelist.value = Boolean(
+    newAccount.platform === 'antigravity' &&
+      !(credentials?.model_mapping && typeof credentials.model_mapping === 'object' && !Array.isArray(credentials.model_mapping)) &&
+      Array.isArray(credentials?.model_whitelist) &&
+      credentials.model_whitelist.some((v) => String(v).trim().length > 0)
   )
+  const rawCompactForSnapshot = credentials?.compact_model_mapping
+  initialCompactHasInvalidEntries.value = Boolean(
+    rawCompactForSnapshot &&
+      typeof rawCompactForSnapshot === 'object' &&
+      !Array.isArray(rawCompactForSnapshot) &&
+      Object.entries(rawCompactForSnapshot as Record<string, unknown>).some(
+        ([from, to]) => typeof to !== 'string' || !from.trim() || !to.trim()
+      )
+  )
+  initialCompactRowCount.value = openAICompactModelMappings.value.length
   initialCompactModelMappingSnapshot.value = canonicalModelMappingKey(
     buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
   )
   editApiKey.value = ''
+  syncedFormBaseline.value = captureSyncedFormBaseline(newAccount.platform)
+}
+
+const currentFormModelMappingKey = (platform?: string) =>
+  canonicalModelMappingKey(
+    platform === 'antigravity'
+      ? buildModelMappingObject('mapping', [], antigravityModelMappings.value)
+      : buildModelRestrictionMapping()
+  )
+
+const captureSyncedFormBaseline = (platform?: string): SyncedFormBaseline => ({
+  name: form.name,
+  notes: form.notes,
+  proxy_id: form.proxy_id,
+  concurrency: form.concurrency,
+  load_factor: form.load_factor,
+  priority: form.priority,
+  rate_multiplier: form.rate_multiplier,
+  status: form.status,
+  group_ids_key: JSON.stringify(form.group_ids),
+  expires_at: form.expires_at,
+  autoPauseOnExpired: autoPauseOnExpired.value,
+  interceptWarmupRequests: interceptWarmupRequests.value,
+  antigravityProjectId: antigravityProjectId.value,
+  mixedScheduling: mixedScheduling.value,
+  allowOverages: allowOverages.value,
+  upstreamRequestIdHeader: upstreamRequestIdHeader.value,
+  openAIImagesUrlToB64JsonEnabled: openAIImagesUrlToB64JsonEnabled.value,
+  openAIImageSizeTiersKey: JSON.stringify(openAIImageSizeTiers.value),
+  autoPause5hThreshold: autoPause5hThreshold.value,
+  autoPause7dThreshold: autoPause7dThreshold.value,
+  autoPause5hDisabled: autoPause5hDisabled.value,
+  autoPause7dDisabled: autoPause7dDisabled.value,
+  autoResetCreditEnabled: autoResetCreditEnabled.value,
+  autoResetCredit5hThreshold: autoResetCredit5hThreshold.value,
+  autoResetCredit7dThreshold: autoResetCredit7dThreshold.value,
+  upstreamBillingAutoProbeEnabled: upstreamBillingAutoProbeEnabled.value,
+  upstreamBillingRateSyncEnabled: upstreamBillingRateSyncEnabled.value,
+  openaiPassthroughEnabled: openaiPassthroughEnabled.value,
+  openaiPassthroughModelFilterEnabled: openaiPassthroughModelFilterEnabled.value,
+  openaiFlattenNamespacesEnabled: openaiFlattenNamespacesEnabled.value,
+  openAILongContextBillingEnabled: openAILongContextBillingEnabled.value,
+  editPlanType: editPlanType.value,
+  openAICompactMode: openAICompactMode.value,
+  openAIResponsesMode: openAIResponsesMode.value,
+  openAIEndpointCapabilitiesKey: JSON.stringify(openAIEndpointCapabilities.value),
+  openaiOAuthResponsesWebSocketV2Mode: openaiOAuthResponsesWebSocketV2Mode.value,
+  openaiAPIKeyResponsesWebSocketV2Mode: openaiAPIKeyResponsesWebSocketV2Mode.value,
+  codexCLIOnlyEnabled: codexCLIOnlyEnabled.value,
+  codexCLIOnlyAppServerEnabled: codexCLIOnlyAppServerEnabled.value,
+  codexFingerprintMode: codexFingerprintMode.value,
+  codexImageToolMode: codexImageToolMode.value,
+  anthropicPassthroughEnabled: anthropicPassthroughEnabled.value,
+  anthropicAPIKeyAuthScheme: anthropicAPIKeyAuthScheme.value,
+  webSearchEmulationMode: webSearchEmulationMode.value,
+  grokOAuthCustomBaseUrlEnabled: grokOAuthCustomBaseUrlEnabled.value,
+  grokOAuthBaseUrl: grokOAuthBaseUrl.value,
+  grokClientToolCacheEnabled: grokClientToolCacheEnabled.value,
+  headerOverrideEnabled: headerOverrideEnabled.value,
+  headerOverrideRowsKey: canonicalRecordKey(headerOverrideRows.value),
+  modelMappingFormKey: currentFormModelMappingKey(platform),
+  compactModelMappingFormKey: canonicalModelMappingKey(
+    buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
+  )
+})
+
+const syncUneditedFieldsFromAccount = (newAccount: Account) => {
+  const baseline = syncedFormBaseline.value
+  if (!baseline) {
+    syncFormFromAccount(newAccount)
+    return
+  }
+
+  syncingForm.value = true
+  void nextTick(() => {
+    syncingForm.value = false
+  })
+
+  const baselineMap = baseline as unknown as Record<string, unknown>
+  const syncRef = <T>(target: { value: T }, key: keyof SyncedFormBaseline, next: T) => {
+    if (target.value === baselineMap[key]) {
+      target.value = next
+      baselineMap[key] = next
+    }
+  }
+  const syncFormField = <K extends keyof typeof form & keyof SyncedFormBaseline>(
+    key: K,
+    next: (typeof form)[K]
+  ) => {
+    if (form[key] === baselineMap[key]) {
+      form[key] = next
+      baselineMap[key] = next
+    }
+  }
+
+  const credentials = newAccount.credentials as Record<string, unknown> | undefined
+  const extra = newAccount.extra as Record<string, unknown> | undefined
+
+  const nextStatus: 'active' | 'inactive' | 'error' =
+    newAccount.status === 'active' || newAccount.status === 'inactive' || newAccount.status === 'error'
+      ? newAccount.status
+      : 'active'
+  syncFormField('name', newAccount.name)
+  syncFormField('notes', newAccount.notes || '')
+  syncFormField('proxy_id', newAccount.proxy_id)
+  syncFormField('concurrency', newAccount.concurrency)
+  syncFormField('load_factor', newAccount.load_factor ?? null)
+  syncFormField('priority', newAccount.priority)
+  syncFormField('rate_multiplier', newAccount.rate_multiplier ?? 1)
+  syncFormField('status', nextStatus)
+  syncFormField('expires_at', newAccount.expires_at ?? null)
+  const nextGroupIDs = newAccount.group_ids || []
+  const nextGroupIDsKey = JSON.stringify(nextGroupIDs)
+  if (JSON.stringify(form.group_ids) === baseline.group_ids_key) {
+    form.group_ids = [...nextGroupIDs]
+    baseline.group_ids_key = nextGroupIDsKey
+  }
+
+  syncRef(autoPauseOnExpired, 'autoPauseOnExpired', newAccount.auto_pause_on_expired === true)
+  syncRef(interceptWarmupRequests, 'interceptWarmupRequests', credentials?.intercept_warmup_requests === true)
+  syncRef(
+    antigravityProjectId,
+    'antigravityProjectId',
+    newAccount.platform === 'antigravity' &&
+      newAccount.type === 'oauth' &&
+      typeof credentials?.antigravity_project_id === 'string'
+      ? credentials.antigravity_project_id.trim()
+      : ''
+  )
+  syncRef(mixedScheduling, 'mixedScheduling', extra?.mixed_scheduling === true)
+  syncRef(allowOverages, 'allowOverages', extra?.allow_overages === true)
+  syncRef(upstreamRequestIdHeader, 'upstreamRequestIdHeader', readUpstreamRequestIdHeader(extra))
+  syncRef(openAIImagesUrlToB64JsonEnabled, 'openAIImagesUrlToB64JsonEnabled', extra?.images_url_to_b64_json === true)
+  const nextImageSizeTiers = readOpenAIImageSizeTiers(extra)
+  if (JSON.stringify(openAIImageSizeTiers.value) === baseline.openAIImageSizeTiersKey) {
+    openAIImageSizeTiers.value = nextImageSizeTiers
+    baseline.openAIImageSizeTiersKey = JSON.stringify(nextImageSizeTiers)
+  }
+
+  syncRef(autoPause5hThreshold, 'autoPause5hThreshold', typeof extra?.auto_pause_5h_threshold === 'number' ? extra.auto_pause_5h_threshold * 100 : null)
+  syncRef(autoPause7dThreshold, 'autoPause7dThreshold', typeof extra?.auto_pause_7d_threshold === 'number' ? extra.auto_pause_7d_threshold * 100 : null)
+  syncRef(autoPause5hDisabled, 'autoPause5hDisabled', extra?.auto_pause_5h_disabled === true)
+  syncRef(autoPause7dDisabled, 'autoPause7dDisabled', extra?.auto_pause_7d_disabled === true)
+  syncRef(autoResetCreditEnabled, 'autoResetCreditEnabled', extra?.auto_reset_credit_enabled === true)
+  syncRef(autoResetCredit5hThreshold, 'autoResetCredit5hThreshold', typeof extra?.auto_reset_credit_5h_threshold === 'number' ? extra.auto_reset_credit_5h_threshold * 100 : 100)
+  syncRef(autoResetCredit7dThreshold, 'autoResetCredit7dThreshold', typeof extra?.auto_reset_credit_7d_threshold === 'number' ? extra.auto_reset_credit_7d_threshold * 100 : 100)
+  const nextProbeEnabled = extra?.upstream_billing_probe_enabled === true
+  syncRef(upstreamBillingAutoProbeEnabled, 'upstreamBillingAutoProbeEnabled', nextProbeEnabled)
+  syncRef(upstreamBillingRateSyncEnabled, 'upstreamBillingRateSyncEnabled', nextProbeEnabled && extra?.upstream_billing_rate_sync_enabled === true)
+
+  if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
+    syncRef(openaiPassthroughEnabled, 'openaiPassthroughEnabled', extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true)
+    syncRef(openaiPassthroughModelFilterEnabled, 'openaiPassthroughModelFilterEnabled', extra?.openai_passthrough_model_filter === true)
+    syncRef(openaiFlattenNamespacesEnabled, 'openaiFlattenNamespacesEnabled', newAccount.type === 'oauth' && extra?.openai_responses_flatten_namespaces === true)
+    syncRef(openAILongContextBillingEnabled, 'openAILongContextBillingEnabled', extra?.openai_long_context_billing_enabled === true)
+    syncRef(editPlanType, 'editPlanType', newAccount.type === 'oauth' ? readPlanType(credentials) : '')
+    syncRef(openAICompactMode, 'openAICompactMode', (extra?.openai_compact_mode as OpenAICompactMode) || 'auto')
+    if (newAccount.type === 'apikey') {
+      const nextCaps = readOpenAIEndpointCapabilities(credentials)
+      if (JSON.stringify(openAIEndpointCapabilities.value) === baseline.openAIEndpointCapabilitiesKey) {
+        openAIEndpointCapabilities.value = nextCaps
+        baseline.openAIEndpointCapabilitiesKey = JSON.stringify(nextCaps)
+      }
+      syncRef(
+        openAIResponsesMode,
+        'openAIResponsesMode',
+        !openAITextGenerationCapabilityEnabled.value ? 'auto' : normalizeOpenAIResponsesMode(extra?.openai_responses_mode)
+      )
+    }
+    const codexBridgeVal = typeof extra?.codex_image_generation_bridge === 'boolean'
+      ? extra.codex_image_generation_bridge
+      : extra?.codex_image_generation_bridge_enabled
+    const nextImageToolMode: CodexImageToolMode =
+      extra?.codex_image_generation_explicit_tool_policy === 'strip'
+        ? 'block'
+        : codexBridgeVal === true
+          ? 'enabled'
+          : codexBridgeVal === false
+            ? 'disabled'
+            : 'inherit'
+    syncRef(codexImageToolMode, 'codexImageToolMode', nextImageToolMode)
+    syncRef(openaiOAuthResponsesWebSocketV2Mode, 'openaiOAuthResponsesWebSocketV2Mode', resolveOpenAIWSModeFromExtra(extra, {
+      modeKey: 'openai_oauth_responses_websockets_v2_mode',
+      enabledKey: 'openai_oauth_responses_websockets_v2_enabled',
+      fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
+      defaultMode: OPENAI_WS_MODE_OFF
+    }))
+    syncRef(openaiAPIKeyResponsesWebSocketV2Mode, 'openaiAPIKeyResponsesWebSocketV2Mode', resolveOpenAIWSModeFromExtra(extra, {
+      modeKey: 'openai_apikey_responses_websockets_v2_mode',
+      enabledKey: 'openai_apikey_responses_websockets_v2_enabled',
+      fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
+      defaultMode: OPENAI_WS_MODE_OFF
+    }))
+    if (newAccount.type === 'oauth' || newAccount.type === 'setup-token') {
+      syncRef(codexCLIOnlyEnabled, 'codexCLIOnlyEnabled', extra?.codex_cli_only === true)
+      syncRef(codexCLIOnlyAppServerEnabled, 'codexCLIOnlyAppServerEnabled', extra?.codex_cli_only_allow_app_server === true)
+    }
+    if (newAccount.type === 'oauth') {
+      const fpMode = extra?.codex_fingerprint_mode as string | undefined
+      syncRef(
+        codexFingerprintMode,
+        'codexFingerprintMode',
+        ['off', 'device', 'session', 'full'].includes(fpMode || '') ? (fpMode as CodexFingerprintMode) : 'off'
+      )
+    }
+    const currentCompactKey = canonicalModelMappingKey(
+      buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
+    )
+    if (
+      currentCompactKey === baseline.compactModelMappingFormKey &&
+      openAICompactModelMappings.value.length === initialCompactRowCount.value
+    ) {
+      const compactMappings = credentials?.compact_model_mapping as Record<string, unknown> | undefined
+      if (compactMappings && typeof compactMappings === 'object' && !Array.isArray(compactMappings)) {
+        openAICompactModelMappings.value = Object.entries(compactMappings).map(([from, to]) => ({
+          from,
+          to: typeof to === 'string' ? to : ''
+        }))
+        initialCompactHasInvalidEntries.value = Object.entries(compactMappings).some(
+          ([from, to]) => typeof to !== 'string' || !from.trim() || !to.trim()
+        )
+      } else {
+        openAICompactModelMappings.value = []
+        initialCompactHasInvalidEntries.value = false
+      }
+      initialCompactRowCount.value = openAICompactModelMappings.value.length
+      const nextCompactKey = canonicalModelMappingKey(
+        buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
+      )
+      initialCompactModelMappingSnapshot.value = nextCompactKey
+      baseline.compactModelMappingFormKey = nextCompactKey
+    }
+  }
+
+  if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
+    syncRef(anthropicPassthroughEnabled, 'anthropicPassthroughEnabled', extra?.anthropic_passthrough === true)
+    syncRef(
+      anthropicAPIKeyAuthScheme,
+      'anthropicAPIKeyAuthScheme',
+      extra?.anthropic_apikey_auth_scheme === 'authorization_bearer' ? 'authorization_bearer' : 'x_api_key'
+    )
+  }
+  if ((newAccount.platform === 'anthropic' || newAccount.platform === 'openai') && newAccount.type === 'apikey') {
+    const wsVal = extra?.web_search_emulation
+    syncRef(
+      webSearchEmulationMode,
+      'webSearchEmulationMode',
+      wsVal === 'enabled' || wsVal === 'disabled' ? wsVal : wsVal === true ? 'enabled' : 'default'
+    )
+  }
+
+  if (newAccount.platform === 'grok' && newAccount.type === 'oauth') {
+    const nextToolCacheSetting = extra?.[GROK_CLIENT_TOOL_CACHE_EXTRA_KEY]
+    syncRef(grokClientToolCacheEnabled, 'grokClientToolCacheEnabled', nextToolCacheSetting === undefined || nextToolCacheSetting === true)
+    const nextCustomBaseEnabled = Boolean(credentials && isCustomGrokBaseUrl(credentials.base_url))
+    const nextCustomBaseUrl = nextCustomBaseEnabled ? String(credentials?.base_url).trim() : ''
+    if (
+      grokOAuthCustomBaseUrlEnabled.value === baseline.grokOAuthCustomBaseUrlEnabled &&
+      grokOAuthBaseUrl.value === baseline.grokOAuthBaseUrl
+    ) {
+      grokOAuthCustomBaseUrlEnabled.value = nextCustomBaseEnabled
+      grokOAuthBaseUrl.value = nextCustomBaseUrl
+      baseline.grokOAuthCustomBaseUrlEnabled = nextCustomBaseEnabled
+      baseline.grokOAuthBaseUrl = nextCustomBaseUrl
+    }
+  }
+
+  if (isHeaderOverrideCapable(newAccount.platform, newAccount.type)) {
+    const nextHeaderEnabled = credentials?.[HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY] === true
+    const nextHeaderRows = credentials
+      ? splitHeaderOverridesObject(credentials[HEADER_OVERRIDES_CREDENTIAL_KEY])
+      : []
+    const nextHeaderRowsKey = canonicalRecordKey(nextHeaderRows)
+    if (
+      headerOverrideEnabled.value === baseline.headerOverrideEnabled &&
+      canonicalRecordKey(headerOverrideRows.value) === baseline.headerOverrideRowsKey
+    ) {
+      headerOverrideEnabled.value = nextHeaderEnabled
+      headerOverrideRows.value = nextHeaderRows
+      baseline.headerOverrideEnabled = nextHeaderEnabled
+      baseline.headerOverrideRowsKey = nextHeaderRowsKey
+    }
+  }
+
+  // Only refresh model mapping UI when user has neither manually edited nor sync-appended models.
+  if (
+    syncAppendedModelIds.value.size === 0 &&
+    currentFormModelMappingKey(newAccount.platform) === baseline.modelMappingFormKey
+  ) {
+    if (newAccount.platform === 'antigravity') {
+      const rawAgMapping = credentials?.model_mapping as Record<string, unknown> | undefined
+      if (rawAgMapping && typeof rawAgMapping === 'object' && !Array.isArray(rawAgMapping)) {
+        antigravityModelMappings.value = Object.entries(rawAgMapping).map(([from, to]) => ({
+          from,
+          to: typeof to === 'string' ? to : ''
+        }))
+      } else {
+        const rawWhitelist = credentials?.model_whitelist
+        if (Array.isArray(rawWhitelist) && rawWhitelist.length > 0) {
+          antigravityModelMappings.value = rawWhitelist
+            .map((v) => String(v).trim())
+            .filter((v) => v.length > 0)
+            .map((m) => ({ from: m, to: m }))
+        } else {
+          antigravityModelMappings.value = []
+        }
+      }
+      hasLegacyAntigravityModelWhitelist.value = Boolean(
+        !(rawAgMapping && typeof rawAgMapping === 'object' && !Array.isArray(rawAgMapping)) &&
+          Array.isArray(credentials?.model_whitelist) &&
+          credentials.model_whitelist.some((v) => String(v).trim().length > 0)
+      )
+    } else if (
+      newAccount.type === 'apikey' ||
+      newAccount.type === 'bedrock' ||
+      ((newAccount.platform === 'gemini' || newAccount.platform === 'anthropic') && newAccount.type === 'service_account') ||
+      newAccount.platform === 'openai' ||
+      newAccount.platform === 'grok'
+    ) {
+      loadModelRestrictionFromMapping(credentials?.model_mapping as Record<string, unknown> | undefined)
+    }
+    initialModelMappingMap.value = normalizePersistedModelMapping(credentials?.model_mapping)
+    baseline.modelMappingFormKey = currentFormModelMappingKey(newAccount.platform)
+  }
 }
 
 async function loadTLSProfiles() {
@@ -5133,11 +5704,14 @@ watch(
     if (!show || !newAccount) {
       return
     }
-    // 仅在弹窗新打开或切换到不同账号时回填表单，防止后台轮询刷新同账号引用时覆盖未保存编辑。
     if (!wasShow || newAccount.id !== previousAccount?.id) {
       syncFormFromAccount(newAccount)
       loadTLSProfiles()
+      return
     }
+    // 同账号刷新仅回填用户未改动的干净字段（例如远端开启 openai_passthrough_model_filter），
+    // 同时保护本地已编辑的草稿与 sync-upstream 追加列表不被后台轮询覆盖。
+    syncUneditedFieldsFromAccount(newAccount)
   },
   { immediate: true }
 )
@@ -5202,6 +5776,7 @@ const syncAntigravityUpstreamModels = async () => {
       const exists = antigravityModelMappings.value.some((mapping) => mapping.from === model)
       if (!exists) {
         antigravityModelMappings.value.push({ from: model, to: model })
+        syncAppendedModelIds.value.add(model)
         addedCount += 1
       }
     }
@@ -5758,6 +6333,13 @@ const handleSubmit = async () => {
       }
     }
 
+    const previousNonMappingCredentials = currentCredentialsWithoutStaleModelMappings()
+    const mappingIntent: MappingSubmitIntent = {
+      preserveModelMapping: true,
+      preserveCompactModelMapping: true
+    }
+    let pendingCredentials: Record<string, unknown> = {}
+
     // For apikey type, handle credentials update
     if (props.account.type === 'apikey') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
@@ -5816,11 +6398,13 @@ const handleSubmit = async () => {
         return
       }
 
-      // Add model mapping only when edited; omit unchanged model_mapping to avoid overwriting server state
-      applyEditableModelMappingCredentials(newCredentials, {
-        includeCompact: props.account.platform === 'openai',
-        respectOpenAIPassthrough: true
-      })
+      // Add model mapping only when edited; omit unchanged model_mapping and opt into preserve/append
+      if (props.account.platform !== 'antigravity') {
+        applyEditableModelMappingCredentials(newCredentials, mappingIntent, {
+          includeCompact: props.account.platform === 'openai',
+          respectOpenAIPassthrough: true
+        })
+      }
       if (props.account.platform === 'openai') {
         applyOpenAIEndpointCapabilities(newCredentials)
       }
@@ -5875,7 +6459,7 @@ const handleSubmit = async () => {
         return
       }
 
-      updatePayload.credentials = newCredentials
+      pendingCredentials = newCredentials
     } else if (props.account.type === 'upstream') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
@@ -5886,6 +6470,11 @@ const handleSubmit = async () => {
         newCredentials.api_key = editApiKey.value.trim()
       }
 
+      if (props.account.platform !== 'antigravity') {
+        delete newCredentials.model_mapping
+        delete newCredentials.compact_model_mapping
+      }
+
       // Add intercept warmup requests setting
       applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
 
@@ -5894,7 +6483,7 @@ const handleSubmit = async () => {
         return
       }
 
-      updatePayload.credentials = newCredentials
+      pendingCredentials = newCredentials
     } else if ((props.account.platform === 'gemini' || props.account.platform === 'anthropic') && props.account.type === 'service_account') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
@@ -5956,7 +6545,7 @@ const handleSubmit = async () => {
       newCredentials.tier_id = 'vertex'
 
       // Add model mapping only when edited
-      applyEditableModelMappingCredentials(newCredentials)
+      applyEditableModelMappingCredentials(newCredentials, mappingIntent)
 
       applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
       applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
@@ -5964,7 +6553,7 @@ const handleSubmit = async () => {
         return
       }
 
-      updatePayload.credentials = newCredentials
+      pendingCredentials = newCredentials
     } else if (props.account.type === 'bedrock') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
@@ -6009,7 +6598,7 @@ const handleSubmit = async () => {
       }
 
       // Model mapping
-      applyEditableModelMappingCredentials(newCredentials)
+      applyEditableModelMappingCredentials(newCredentials, mappingIntent)
 
       applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
       applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
@@ -6017,56 +6606,34 @@ const handleSubmit = async () => {
         return
       }
 
-      updatePayload.credentials = newCredentials
+      pendingCredentials = newCredentials
     } else {
-      // For oauth/setup-token types, only update intercept_warmup_requests if changed
+      // For oauth/setup-token types, start from non-mapping credentials (or {} for spark shadow)
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
-      const newCredentials = currentCredentialsWithoutStaleModelMappings()
+      const newCredentials = isSparkShadow.value ? {} : { ...previousNonMappingCredentials }
 
-      applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
-      applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
-      if (!applyTempUnschedConfig(newCredentials)) {
-        return
+      if (!isSparkShadow.value) {
+        applyInterceptWarmup(newCredentials, interceptWarmupRequests.value, 'edit')
+        applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
+        if (!applyTempUnschedConfig(newCredentials)) {
+          return
+        }
       }
 
-      const finalized = isSparkShadow.value
-        ? (Object.keys(newCredentials).length > 0 ? newCredentials : undefined)
-        : finalizeUpdatedCredentials(newCredentials, currentCredentialsWithoutStaleModelMappings())
-      if (finalized) {
-        updatePayload.credentials = finalized
-      } else {
-        delete updatePayload.credentials
-      }
+      pendingCredentials = newCredentials
     }
 
     // OpenAI/Grok OAuth: persist model mapping to credentials only when edited
     if ((props.account.platform === 'openai' || props.account.platform === 'grok') && props.account.type === 'oauth') {
-      const currentCredentials = isSparkShadow.value
-        ? {}
-        : (updatePayload.credentials as Record<string, unknown>) || currentCredentialsWithoutStaleModelMappings()
-      const newCredentials: Record<string, unknown> = { ...currentCredentials }
-      applyEditableModelMappingCredentials(newCredentials, {
+      applyEditableModelMappingCredentials(pendingCredentials, mappingIntent, {
         includeCompact: props.account.platform === 'openai',
         respectOpenAIPassthrough: props.account.platform === 'openai'
       })
-
-      const finalized = isSparkShadow.value
-        ? (Object.keys(newCredentials).length > 0 ? newCredentials : undefined)
-        : finalizeUpdatedCredentials(newCredentials, currentCredentialsWithoutStaleModelMappings())
-      if (finalized) {
-        updatePayload.credentials = finalized
-      } else {
-        delete updatePayload.credentials
-      }
     }
 
     // Grok OAuth: 自定义上游地址 + 请求头覆写。base_url 仅改写转发端点，
     // OAuth 授权与令牌刷新链路不读取该值；关闭开关即恢复默认官方网关。
     if (props.account.platform === 'grok' && props.account.type === 'oauth') {
-      const currentCredentials =
-        (updatePayload.credentials as Record<string, unknown>) || currentCredentialsWithoutStaleModelMappings()
-      const newCredentials: Record<string, unknown> = { ...currentCredentials }
-
       if (grokOAuthCustomBaseUrlEnabled.value) {
         const trimmedBaseUrl = grokOAuthBaseUrl.value.trim()
         if (!trimmedBaseUrl) {
@@ -6077,9 +6644,9 @@ const handleSubmit = async () => {
           appStore.showError(t('admin.accounts.grokCustomBaseUrl.invalid'))
           return
         }
-        newCredentials.base_url = trimmedBaseUrl
+        pendingCredentials.base_url = trimmedBaseUrl
       } else {
-        delete newCredentials.base_url
+        delete pendingCredentials.base_url
       }
 
       if (headerOverrideEnabled.value) {
@@ -6089,14 +6656,7 @@ const handleSubmit = async () => {
           return
         }
       }
-      applyHeaderOverride(newCredentials, headerOverrideEnabled.value, headerOverrideRows.value, 'edit')
-
-      const finalized = finalizeUpdatedCredentials(newCredentials, currentCredentialsWithoutStaleModelMappings())
-      if (finalized) {
-        updatePayload.credentials = finalized
-      } else {
-        delete updatePayload.credentials
-      }
+      applyHeaderOverride(pendingCredentials, headerOverrideEnabled.value, headerOverrideRows.value, 'edit')
 
       const newExtra: Record<string, unknown> = {
         ...((props.account.extra as Record<string, unknown>) || {})
@@ -6111,34 +6671,28 @@ const handleSubmit = async () => {
     // 仅 OAuth 非影子账号：
     // 影子账号凭据由母账号管理(且后端会 sanitize),setup-token 无订阅调度语义。
     if (props.account.platform === 'openai' && props.account.type === 'oauth' && !isSparkShadow.value) {
-      const currentCredentials = (updatePayload.credentials as Record<string, unknown>) || currentCredentialsWithoutStaleModelMappings()
-      const withPlanType = applyPlanType({ ...currentCredentials }, editPlanType.value)
-      const finalized = finalizeUpdatedCredentials(withPlanType, currentCredentialsWithoutStaleModelMappings())
-      if (finalized) {
-        updatePayload.credentials = finalized
-      } else {
-        delete updatePayload.credentials
-      }
+      applyPlanType(pendingCredentials, editPlanType.value)
     }
 
     // Antigravity: persist model mapping to credentials only when edited (applies to all antigravity types)
     // Antigravity 只支持映射模式
     if (props.account.platform === 'antigravity') {
-      const currentCredentials = (updatePayload.credentials as Record<string, unknown>) || currentCredentialsWithoutStaleModelMappings()
-      const newCredentials: Record<string, unknown> = { ...currentCredentials }
       if (props.account.type === 'oauth') {
-        applyAntigravityProjectID(newCredentials, antigravityProjectId.value, 'edit')
+        applyAntigravityProjectID(pendingCredentials, antigravityProjectId.value, 'edit')
       }
 
-      applyEditableModelMappingCredentials(newCredentials, { antigravity: true })
-
-      const finalized = finalizeUpdatedCredentials(newCredentials, currentCredentialsWithoutStaleModelMappings())
-      if (finalized) {
-        updatePayload.credentials = finalized
-      } else {
-        delete updatePayload.credentials
-      }
+      applyEditableModelMappingCredentials(pendingCredentials, mappingIntent, { antigravity: true })
     }
+
+    finalizeCredentialsPayload(
+      updatePayload,
+      pendingCredentials,
+      previousNonMappingCredentials,
+      mappingIntent,
+      {
+        isSparkShadow: isSparkShadow.value
+      }
+    )
 
     // For antigravity accounts, handle mixed_scheduling and allow_overages in extra
     if (props.account.platform === 'antigravity') {
