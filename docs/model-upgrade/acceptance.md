@@ -8,7 +8,7 @@ Sub2API 入口、映射、重试、计费和错误分类的可观察行为，不
 
 - 本次候选基线：`16c7cf2f070ead8c800dedc24c8062b7a83658b5`（`v0.2.32`）。
 - GPT-6.3 Astra 的仓内声明最低客户端版本：`0.177.0`。
-- 固定 Codex direct HTTP 出站版本：`0.177.3`，必须不低于所有内置模型的最低版本。
+- 固定 Codex direct HTTP 出站版本：`0.179.0`，必须不低于所有内置模型的最低版本。
 - 通过条件：下面每项不变量至少有一个可执行用例覆盖真实入口；正向和反向行为都能区分；
   定向测试实际执行且退出码为 0；没有通过删除、跳过或弱化旧断言取得通过。
 - 未覆盖真实 OAuth/PAT/SetupToken、真实供应商响应、线上 TLS/压缩、数据库迁移和部署时，
@@ -18,7 +18,7 @@ Sub2API 入口、映射、重试、计费和错误分类的可观察行为，不
 
 | 编号 | 输入 | 期望 | 已有测试名或缺口 | 验证命令 |
 | --- | --- | --- | --- | --- |
-| M1 目录与版本门禁 | 官方 slug `gpt-6.3-astra`、日期/effort 变体、内置模型清单 | 别名归一到 `gpt-6.3-astra`；最低版本为 `0.177.0`；固定 `0.177.3` 不低于该下限；未知 `gpt-6.3` 系列不被误认；高出版本被门禁拒绝 | `TestGPT63AstraIdentityAndEffort`、`TestBundledCodexModelMinimalClientVersions`、`TestBundledCodexMinimalClientVersionAliases`、`TestCodexBaseInstructionsForModel`、`TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions` | C1、C2 |
+| M1 目录与版本门禁 | 官方 slug `gpt-6.3-astra`、日期/effort 变体、内置模型清单 | 别名归一到 `gpt-6.3-astra`；最低版本为 `0.177.0`；固定 `0.179.0` 不低于该下限；未知 `gpt-6.3` 系列不被误认；高出版本被门禁拒绝 | `TestGPT63AstraIdentityAndEffort`、`TestBundledCodexModelMinimalClientVersions`、`TestBundledCodexMinimalClientVersionAliases`、`TestCodexBaseInstructionsForModel`、`TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions` | C1、C2 |
 | M2 官方普通请求 | Responses 请求 `gpt-6.3-astra`，`stream:false`，`reasoning.effort:high` | 实际出站模型仍为 `gpt-6.3-astra`，effort 保留；不允许的 `none/minimal/auto/ultra/persistent` 在触达上游前明确失败 | `TestGPT63NativeResponsesOutbound`、`TestGPT63StrictEffortAllowlistRejectsUnknownAndNestedAuto`、`TestOpenAIResponsesHandlerReturnsClean400JSONForGPT63ValidationErrors` | C2、C4 |
 | M3 官方与第三方映射 | 官方账号映射到无供应商前缀的 Astra；第三方账号映射到 `openai/gpt-6.3-astra` 或其它供应商命名空间 | 官方账号可解析本地 effort/compact 后缀；第三方命名空间保持配置原样，不被官方规则误改 | `TestGPT63PassthroughHTTPAndWSResolveLocalSuffixes`、`TestGPT63ThirdPartyRelayPreservesVendorNamespacedModelMapping`、`TestGPT63ThirdPartyRelayPassthroughAdmissionMatchesWireModel` | C2 |
 | M4 渠道准入与实际出站一致 | 渠道映射 `upgrade-public -> upgrade-astra`，账号再映射到实际出站模型；渠道 `BillingModelSource=upstream` 且限制模型 | 调度准入、模型限制、请求体替换和真实出站使用同一个最终模型；官方 OAuth 非流式请求的 SSE 上游回复与第三方 SSE 正向路径都命中；若白名单只允许渠道别名而不含最终模型，则在调度前拒绝且零上游请求 | 服务层 `TestOpenAISelectAccountForModelWithExclusions_UpstreamRestrictionSkipsDisallowedAccount` 等；handler 层 `TestModelUpgradeAcceptanceChannelAdmissionMatchesMappedWire`（含 `alias_only_allowlist_rejects_before_upstream`） | C2、C3 |
@@ -73,9 +73,9 @@ Sub2API 入口、映射、重试、计费和错误分类的可观察行为，不
 `upstream` 时使用实际出站模型。这里默认来源（空字符串）也按 Astra 原价计费；显式 upstream
 来源要由通用的 `RecordUsage` 用例证明，不应把默认来源结果标成 upstream 证据。
 
-版本错误示例中，账号元数据声明 `minimal_client_version=0.999.0` 且固定出站为 `0.177.3` 时，
+版本错误示例中，账号元数据声明 `minimal_client_version=0.999.0` 且固定出站为 `0.179.0` 时，
 即使 400 文案同时包含“not supported when using Codex with a ChatGPT account”，也只能发送一次并
-返回 400 JSON；实际响应保留上游诊断，不要求字节级原样。账号元数据满足 `0.177.3` 时，真实套餐
+返回 400 JSON；实际响应保留上游诊断，不要求字节级原样。账号元数据满足 `0.179.0` 时，真实套餐
 限制仍应写入模型级冷却并切换第二个账号。
 
 ### 负例
@@ -84,7 +84,7 @@ Sub2API 入口、映射、重试、计费和错误分类的可观察行为，不
   `openai/gpt-6.3-astra` 时，调度必须拒绝该账号，不能让它先通过准入再在出站阶段失败；
   handler 组合应返回 `404 model_not_found`，上游调用次数为 0。
 - 账号映射到非 Astra 目标时，不允许把全局 Astra fallback 的 `max` 或 Astra 专属 effort 写进重试正文。
-- 版本滞后保护不能吞掉真实套餐限制；`0.177.0` 满足 `0.177.3` 固定版本时，真实套餐 400 仍应触发
+- 版本滞后保护不能吞掉真实套餐限制；`0.177.0` 满足 `0.179.0` 固定版本时，真实套餐 400 仍应触发
   模型级冷却和换号。
 - 无交互任务流已经提交 200 SSE 后再出错时，已有 `TestOpenAIEnsureForwardErrorResponse_PreservesCommittedStreamError`
   必须保持原流错误，不得再追加第二个终止事件。

@@ -262,7 +262,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				nil,
 			)
 		}
-		requestedReasoningEffort := CanonicalRequestedReasoningEffort(normalized, strings.TrimSpace(values[1].String()))
 		if next, policyErr := applyOpenAIWSReasoningEffortPolicy(normalized, hooks); policyErr != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
 		} else {
@@ -390,6 +389,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		mappedAccountModel := account.GetMappedModel(requestModel)
 		upstreamModel := normalizeOpenAIModelForUpstream(account, mappedAccountModel)
+		// Resolve aliases and inherited models before interpreting the original frame.
+		requestedReasoningEffort := CanonicalRequestedReasoningEffort(trimmed, originalModel, requestModel, upstreamModel)
 		if next, suffixErr := applyOpenAIWSGPT63LocalEffortSuffix(normalized, hooks, upstreamModel, mappedAccountModel, requestModel, originalModel); suffixErr != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, suffixErr.Error(), suffixErr)
 		} else {
@@ -702,6 +703,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				turn,
 				writeClientMessage,
 			)
+			if result != nil {
+				result.RequestedReasoningEffort = currentBridgePayload.requestedReasoningEffort
+			}
 			if bridgeErr != nil && isOpenAIWSSessionPreempted(ctx) {
 				return errOpenAIWSSessionPreempted
 			}

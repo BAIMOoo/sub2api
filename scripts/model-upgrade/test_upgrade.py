@@ -67,7 +67,7 @@ class UpgradeToolTests(unittest.TestCase):
         self.assertEqual(document["interface_cases"], [])
 
     def test_compare_reports_add_remove_capabilities_aliases_and_cases(self):
-        code, text, error = invoke("compare", "--old", OLD, "--new", NEW, "--pinned-version", "0.177.3", "--format", "json")
+        code, text, error = invoke("compare", "--old", OLD, "--new", NEW, "--pinned-version", "0.177.3", "--fixture-version", "0.177.3", "--format", "json")
         self.assertEqual(code, 0, error)
         document = json.loads(text)
         comparison = document["comparison"]
@@ -82,6 +82,14 @@ class UpgradeToolTests(unittest.TestCase):
         wire = next(item for item in document["pre_release_checklist"] if item["id"] == "wire_layouts")
         self.assertIn("CodexExec0177NativeWireLayouts", wire["command"])
         self.assertIn("TestCodex0177HTTPWireReference", next(item for item in document["pre_release_checklist"] if item["id"] == "http_reference")["command"])
+
+    def test_default_fixture_targets_current_linux_tests(self):
+        code, output, error = invoke("compare", "--old", OLD, "--new", NEW, "--pinned-version", "0.179.0", "--format", "json")
+        self.assertEqual(code, 0, error)
+        commands = {item["id"]: item.get("command") for item in json.loads(output)["pre_release_checklist"]}
+        self.assertIn("CodexExec0179NativeWireLayouts", commands["wire_layouts"])
+        self.assertIn("TestCodex0179(HTTP|Isolation)", commands["http_reference"])
+        self.assertIn("TestCodex0179TLSInterop", commands["tls_reference"])
 
     def test_invalid_catalog_has_clear_exit_64_without_traceback(self):
         code, output, error = invoke("compare", "--old", OLD, "--new", INVALID, "--format", "json")

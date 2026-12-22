@@ -32,7 +32,7 @@ The runner command `notify-latest` regenerates and resends the last report, expl
 
 1. Acquires a process lock and verifies fresh production health, account identity and proxy binding.
 2. Reads the exact `main` SHA and its matching Actions conclusion. Missing/failed CI remains separate from production findings.
-3. Discovers official stable Codex, verifies published digests for the CLI and its code-mode host, and retains the approved 0.177.3 binary separately (switching the host's active baseline only after production upgrade and acceptance under the owner's release gate). Discovery is a drift check, not an update to the [fixed gateway target](CODEX_EXEC_WIRE_CONTRACT.md). The reference contains separate native TLS and synthetic HTTP records, not credential or deployment approval.
+3. Discovers official stable Codex, verifies published digests for the CLI and its code-mode host, and retains the host's approved binary separately. The 0.179.0 repository target does not authorize changing the host baseline. Switch it only after production upgrade and acceptance under the owner's release gate. Discovery is a drift check, not an update to the [fixed gateway target](CODEX_EXEC_WIRE_CONTRACT.md). The reference contains separate native TLS and synthetic HTTP records, not credential or deployment approval.
 4. Captures a separate local default ClientHello offer, then official `codex exec` requests through a local inspection CA and the selected SOCKS exit. Local WebSocket upgrades are rejected so `codex exec` falls back to HTTP. Apps, plugins and analytics are disabled in the synthetic workspace. Desktop, TUI and IDE clients are not covered by this reference.
 5. Replays native HTTP payloads through the dedicated loopback gateway key and captures the actual gateway HTTP and ClientHello. Ordinary requests run every day; tools and compaction rotate. Acceptance and official version changes run both. Compaction V2 is observed through `compaction_trigger`, provider compaction output and subsequent replay.
 6. Exercises Responses, Chat Completions and Messages independently. These bridge tests check successful completion and converted request semantics, not equality with the `codex exec` workspace prompt.
@@ -92,7 +92,18 @@ GOMAXPROCS=2 go test -p 1 -parallel 1 -tags=unit ./internal/pkg/openai ./interna
 
 Fault injection is local/mock only. CI receives no production secrets and makes no live account calls.
 
+## Single authorized Astra check
+
+The approved patrol account may also serve this check. Record the authorized client, model, time window, shared quota and spending limit. Acquire the patrol lock before checking the catalog and hold it through completion. Stop if busy. Keep the official login directory isolated from production gateway tokens and refresh state. Never export, copy or convert login material. Use only the supported login and approved exit.
+
+1. Verify the [Pinned Egress Version](../FORK_CONTRACT.md) and published SHA-256 digests for the target Linux x86_64 CLI and code-mode host. Do not substitute the latest release or the scheduled baseline.
+2. Before any model call, require a successful authenticated refresh of the same account's official catalog with `client_version=<target>`. Confirm visible, compatible `gpt-6.3-astra` and Persistent support. Reject cached or bundled fallback lists even if a login record exists or the command succeeds. HTTP 200 alone does not establish availability. Stop on missing evidence. On authentication failure the owner must restore the official login before a fresh check.
+3. Proceed only if the selected client can enforce the spending limit and one upstream direct HTTP Responses POST across all attempts. Request Persistent explicitly with a short synthetic prompt. Allow no tool calls, continuation, retries, failover or replay. Stop even on timeout. A prompt alone cannot enforce these limits. Neither a patrol nor the full matrix below fits this budget. Filtering `codexlive` to Responses neither selects Persistent nor caps attempts. It cannot consume an official login directly.
+4. Record only sanitized version, model, requested and observed effort, attempt count, usage and outcome. Omit account identifiers, bodies and raw logs. The [0.179.0 Astra sample](../backend/internal/service/testdata/codex_exec_0179_linux_amd64/README.md) shows `persistent` in turn metadata despite `reasoning.effort=disabled`. Require the expected answer and upstream `response.completed` with status `completed`. Completion alone cannot confirm the applied effort. Mark missing evidence `unverified`. Keep official CLI, local candidate SHA, independent native TLS and production deployment results separate.
+
 ## Opt-in candidate live verification
+
+Run this full matrix only with explicit authorization for all routes and their request costs.
 
 Use an approved non-production test credential and record the exact candidate SHA. This test makes real, potentially billable supplier requests. It does not start the gateway server, connect to a database, refresh credentials, or change deployment or monitor state. It exercises the public forwarding methods with the real HTTP repository, not ingress authentication or deployment routing.
 

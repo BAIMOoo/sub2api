@@ -23,7 +23,7 @@ import (
 
 // TestCodex0171HTTPWireReference verifies backward compatibility for callers
 // targeting the superseded 0.171.0 reference: zstd framing and body layouts stay
-// lossless while outbound HTTP headers upgrade to the pinned 0.177.3 contract.
+// lossless while outbound HTTP headers upgrade to the pinned 0.179.0 contract.
 func TestCodex0171HTTPWireReference(t *testing.T) {
 	raw, err := os.ReadFile("testdata/codex_exec_0171_linux_amd64/http.json")
 	require.NoError(t, err)

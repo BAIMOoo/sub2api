@@ -161,3 +161,70 @@ func TestGatewayCompatibilityHandlersReasoningEffortPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesMappedPersistentUsage(t *testing.T) {
+	const groupID int64 = 3132
+	const astra = "gpt-6.3-astra"
+	const codex = `{"effort":"disabled","context":"all_turns"}`
+	const public = `{"experimental":{"persistent":{}}}`
+	for _, tc := range []struct{ name, channel, reasoning, ceiling, want string }{
+		{"account alias", "alias", codex, "xhigh", "xhigh"},
+		{"channel and account", "routed", codex, "xhigh", "xhigh"},
+		{"channel allowed", astra, codex, "", "persistent"},
+		{"public allowed", "alias", public, "", "persistent"},
+		{"public capped", "routed", public, "xhigh", "xhigh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newAstraProCapturedUpstream(&http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"id":"resp_effort","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+			})
+			account := service.Account{
+				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "test", "model_mapping": map[string]any{tc.channel: astra}},
+				Extra:       map[string]any{"openai_responses_supported": true},
+			}
+			var channel *service.ChannelService
+			if tc.channel != "alias" {
+				channel = service.NewChannelService(&openAIWSUsageHandlerChannelRepoStub{
+					channels:       []service.Channel{{ID: 906, Name: "effort", Status: service.StatusActive, GroupIDs: []int64{groupID}, ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {"alias": tc.channel}}}},
+					groupPlatforms: map[int64]string{groupID: service.PlatformOpenAI},
+				}, nil, nil, nil, nil)
+			}
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billing.Stop)
+			usage := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)}
+			repo := openAIImagesSizeRoutingAccountRepo{openAIImagesFailoverAccountRepo{accounts: []service.Account{account}}}
+			gateway := service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, nil, upstream, &service.DeferredService{}, nil, nil, nil, channel, nil, nil, nil)
+			h := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing, service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, nil, cfg)
+			body := fmt.Sprintf(`{"model":"alias","reasoning":{"effort":"low"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":%s}]}`, tc.reasoning)
+			c, rec := newAstraProFailoverContext(t, body)
+			key := c.MustGet(string(middleware.ContextKeyAPIKey)).(*service.APIKey)
+			key.Group.MaxReasoningEffort = tc.ceiling
+			key.Group.Hydrated = true
+			key.Group.Status = service.StatusActive
+			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.Group, key.Group))
+			h.Responses(c)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			_, _, bodies := upstream.snapshot()
+			require.Len(t, bodies, 1)
+			require.Equal(t, astra, gjson.GetBytes(bodies[0], "model").String())
+			require.Equal(t, "low", gjson.GetBytes(bodies[0], "reasoning.effort").String())
+			active := gjson.GetBytes(bodies[0], "input.1.reasoning")
+			if tc.ceiling == "" {
+				require.JSONEq(t, tc.reasoning, active.Raw)
+			} else {
+				require.Equal(t, tc.ceiling, active.Get("effort").String())
+				require.False(t, active.Get("experimental.persistent").Exists())
+			}
+			require.Len(t, usage.created, 1)
+			log := <-usage.created
+			require.NotNil(t, log.ReasoningEffort)
+			require.Equal(t, tc.want, *log.ReasoningEffort)
+			require.NotNil(t, log.RequestedReasoningEffort)
+			require.Equal(t, "persistent", *log.RequestedReasoningEffort)
+		})
+	}
+}

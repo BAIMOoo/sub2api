@@ -480,29 +480,29 @@ func TestOpenAIGateway_FixedHTTP400ExplicitCompactVersionLagSkipsFallback(t *tes
 	}{
 		{
 			name:           "forward_http_version_lag",
-			minimalVersion: "0.178.0",
+			minimalVersion: "0.179.1",
 			upstreamError:  planGated400,
 		},
 		{
 			name:           "passthrough_http_version_lag",
 			passthrough:    true,
-			minimalVersion: "0.178.0",
+			minimalVersion: "0.179.1",
 			upstreamError:  planGated400,
 		},
 		{
 			name:           "stream_signal_version_lag",
 			streamSignal:   true,
-			minimalVersion: "0.178.0",
+			minimalVersion: "0.179.1",
 		},
 		{
 			name:           "genuine_plan_gated_still_uses_compact_fallback",
-			minimalVersion: "0.177.3",
+			minimalVersion: "0.179.0",
 			upstreamError:  planGated400,
 			wantFallback:   true,
 		},
 		{
 			name:           "context_length_still_uses_compact_fallback",
-			minimalVersion: "0.178.0",
+			minimalVersion: "0.179.1",
 			upstreamError:  context400,
 			wantFallback:   true,
 		},

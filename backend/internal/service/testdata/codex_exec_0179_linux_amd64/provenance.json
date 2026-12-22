@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "captured_date": "2026-12-22",
+  "release_tag": "rust-v0.179.0",
+  "release_id": 487135826,
+  "release_url": "https://github.com/openai/codex/releases/tag/rust-v0.179.0",
+  "source_sha": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+  "binary_version": "codex-cli 0.179.0",
+  "binaries": {
+    "codex": {
+      "asset": "codex-x86_64-unknown-linux-musl.tar.gz",
+      "archive_sha256": "8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74",
+      "extracted_binary_sha256": "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316"
+    },
+    "codex-code-mode-host": {
+      "asset": "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
+      "archive_sha256": "38d6eed0a9bd7c7aad9d038c9a9c3bad36edf669b9523aec4723abef11b3763a",
+      "extracted_binary_sha256": "f7d8d2508f4c757b712ba736579b95d3249b602245136760cd95770cd21d9fec"
+    }
+  },
+  "container_image": "python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e",
+  "docker_platform": "linux/amd64",
+  "distribution": "Alpine Linux 3.24.4",
+  "kernel": "6.12.76-linuxkit",
+  "isolation": {
+    "network_mode": "none",
+    "read_only_rootfs": true,
+    "hosts_override": {
+      "chatgpt.com": "127.0.0.1"
+    },
+    "repo_mounted_into_container": false,
+    "real_auth_accessed": false,
+    "real_model_provider_contacted": false
+  },
+  "layers": {
+    "http_synthetic_oauth_custom_ca": {
+      "compressed_body_sha256": {
+        "standard1": "02554d5ac6742e65ccad4a3842ddd5e056c812ca8404954bd3e9c1bf77f170ae",
+        "compact2": "19e8e6e33fcaeda3c432785a67a567d435811e24850ca2364ef46928fe4d2727",
+        "astra1": "3dd5013db47b7c996c1df2f1138a9699476d2aa0fdab3e7b223ee1b18382c512",
+        "lite1": "a2a9368291fa707f809958a1df748f02e0200bae161a86bd26dd0197b7f9d917",
+        "cookie2": "4e7b1c36269168a2e7fe8b8dcaae6b835b890df604029258eba24bae5ded20a3",
+        "state2": "5faa2634d242406dce1d9e80d599fd2472793bf64b0117e64cb80b06b05ad90b",
+        "summary1": "1d9a81083b3b38c069f5c19aa1a58c9eb20f8f1bc69104130f2d6dd8be493712"
+      }
+    },
+    "native_default_connector": {
+      "temporary_container_trust_root": true,
+      "ca_environment_override": false,
+      "proxy": false,
+      "negotiated": "TLSv1.3",
+      "protocol": "HTTP/1.1",
+      "responses_completed": [
+        "gpt-5.5",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra"
+      ]
+    },
+    "negative_control": {
+      "container_trust_root": false,
+      "model": "gpt-5.5",
+      "unknown_ca_alerts": 60,
+      "responses_posts": 0
+    },
+    "native_http_fallback_offer": {
+      "fixture_sha256": "edf8cd03301ab310c9a3522ff5e32176fa4e8eb22d78c4be7231cb1f34083aa7",
+      "temporary_container_trust_root": false,
+      "ca_environment_override": false,
+      "proxy": false,
+      "span": "responses_http",
+      "stage": "workspace_routing_discovery",
+      "identical_offers": 12,
+      "unknown_ca_alerts_whole_run": 60,
+      "exit_code": 1,
+      "responses_posts": 0
+    }
+  },
+  "single_native_end_to_end_capture": false
+}

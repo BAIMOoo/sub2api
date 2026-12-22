@@ -63,8 +63,8 @@ func testProbe(t *testing.T, limit int) (context.Context, Config) {
 func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 	ctx, cfg := testProbe(t, 1)
 	turnMeta := `{"installation_id":"47143ab4-9c0e-46e5-861e-78e5d405d398","session_id":"session","sandbox":"seccomp"}`
-	body := `{"input":"private prompt","prompt_cache_key":"session","client_metadata":{"session_id":"session","thread_id":"thread","x-codex-window-id":"window","x-codex-installation-id":"47143ab4-9c0e-46e5-861e-78e5d405d398","x-codex-turn-metadata":"{\"installation_id\":\"47143ab4-9c0e-46e5-861e-78e5d405d398\",\"session_id\":\"session\",\"sandbox\":\"seccomp\"}"},"unknown_field":"must remain visible"}`
-	head := fmt.Sprintf("POST /backend-api/codex/responses HTTP/1.1\r\nversion: 0.177.3\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nauthorization: Bearer NEVER_SAVE_ME\r\ncookie: secret-cookie\r\nx-codex-turn-metadata: %s\r\nx-codex-installation-id: 47143ab4-9c0e-46e5-861e-78e5d405d398\r\nsession-id: session\r\nthread-id: thread\r\nx-codex-window-id: window\r\nhost: chatgpt.com\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n", turnMeta, len(body))
+	body := `{"input":"private prompt","prompt_cache_key":"session","client_metadata":{"originator":"codex_exec","session_id":"session","thread_id":"thread","x-codex-window-id":"window","x-codex-installation-id":"47143ab4-9c0e-46e5-861e-78e5d405d398","x-codex-turn-metadata":"{\"installation_id\":\"47143ab4-9c0e-46e5-861e-78e5d405d398\",\"session_id\":\"session\",\"sandbox\":\"seccomp\"}"},"unknown_field":"must remain visible"}`
+	head := fmt.Sprintf("POST /backend-api/codex/responses HTTP/1.1\r\nversion: 0.179.0\r\noriginator: codex_exec\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nauthorization: Bearer NEVER_SAVE_ME\r\ncookie: secret-cookie\r\nx-codex-turn-metadata: %s\r\nx-codex-installation-id: 47143ab4-9c0e-46e5-861e-78e5d405d398\r\nsession-id: session\r\nthread-id: thread\r\nx-codex-window-id: window\r\nhost: chatgpt.com\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n", turnMeta, len(body))
 	dst := &memoryConn{}
 	conn := WrapHTTP(ctx, dst)
 	wire := head + body
@@ -93,6 +93,9 @@ func TestProbeFragmentedWireRedactionAndRestartBudget(t *testing.T) {
 	}
 	if !bytes.Contains(raw, []byte("unknown_field")) {
 		t.Fatal("silently dropped unknown field")
+	}
+	if !bytes.Contains(raw, []byte(`"metadata_originator_matches":true`)) {
+		t.Fatal("missing body and header originator parity check")
 	}
 	if !bytes.Contains(raw, []byte(`"x-codex-exclude":"tools,usage.attribution"`)) ||
 		!bytes.Contains(raw, []byte(`"x-codex-exclude-stream-fields":"delta.sequence_number,reasoning.added.encrypted_content"`)) {

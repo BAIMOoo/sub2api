@@ -64,7 +64,7 @@
 
 ### 版本下限怎么算
 
-- 描述符中的 `minimal_client_version` 是关键字段。当前 `gpt-6.3-astra` 描述符声明 `0.177.0`，固定 HTTP 出站常量是 `0.177.3`。
+- 描述符中的 `minimal_client_version` 是关键字段。当前 `gpt-6.3-astra` 描述符声明 `0.177.0`，固定 HTTP 出站常量是 `0.179.0`。
 - [`BundledCodexModelMinimalClientVersions`](../../backend/internal/pkg/openai/codex_bundled_models.go) 汇总全部内置描述符；`BundledCodexMinimalClientVersion(model)` 还会解析 effort、日期和 compact 后缀。
 - 账号同步快照里的 `MinimalClientVersion` 与内置描述符取较高值，`codexModelMinimalClientVersion` 负责这一步。
 - 固定 HTTP 版本必须由人工升级，不能在请求时按上游目录自动抬高。门禁测试是 [`TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions`](../../backend/internal/service/openai_codex_minimal_client_version_test.go)。
@@ -113,7 +113,7 @@ passthrough 开放时认证仍由账号提供，但普通 `model_mapping` 不重
 - 同一上游 WS attempt 绑定一个账号；后续轮次可以换模型，但该账号必须支持新模型。连接内不支持的模型切换会返回 `newOpenAIWSUnsupportedModelSwitchError`，让客户端重连，而不是悄悄改成别的模型。
 - composite 分组的账号和协议解析是连接级的；同一连接内切换公开模型需要新连接。
 - handler 可在“当前轮尚未产生客户端可见输出且能安全重建重放载荷”时换号重启当前轮；已经发给客户端的 token 不重放。
-- WS→HTTP bridge 是 **WS 入站、上游 HTTP SSE** 的实现，不等于客户端自动降级到普通 HTTP 入口。WS 路径继续使用上游行为，固定 HTTP `0.177.3` 的身份、Cookie、TLS profile 和正文策略不得泄漏进去。
+- WS→HTTP bridge 是 **WS 入站、上游 HTTP SSE** 的实现，不等于客户端自动降级到普通 HTTP 入口。WS 路径继续使用上游行为，固定 HTTP `0.179.0` 的身份、Cookie、TLS profile 和正文策略不得泄漏进去。
 
 ### Compact
 
@@ -160,7 +160,7 @@ passthrough 开放时认证仍由账号提供，但普通 `model_mapping` 不重
 
 ### 上游合并不应改掉的 fork 行为
 
-- 固定直接 HTTP 身份：`codex_exec 0.177.3 / Linux x86_64`、实采头序、`zstd,gzip`、`DisableCompression`、TLS profile 和固定正文布局。
+- 固定直接 HTTP 身份：`codex_exec 0.179.0 / Linux x86_64`、实采头序、`zstd,gzip`、`DisableCompression`、TLS profile 和固定正文布局。
 - 版本下限门禁，以及版本错误 `400` 不冷却、不切号、不做 compact 换模。
 - HTTP 与 WS 的传输隔离：WS 继续遵循上游行为，不得继承 HTTP Cookie、TLS profile 或固定身份。
 - compact 客户端兼容入口与上游 `remote_compaction_v2` 出站语义。
@@ -171,7 +171,7 @@ passthrough 开放时认证仍由账号提供，但普通 `model_mapping` 不重
 
 | 场景 | 关键差异 |
 | --- | --- |
-| OpenAI OAuth/PAT/SetupToken 直接 HTTP | 使用固定 `0.177.3` Codex HTTP 身份、Standard/Lite 布局、固定头和 compact v2；模型描述符的 `minimal_client_version` 是硬门禁。 |
+| OpenAI OAuth/PAT/SetupToken 直接 HTTP | 使用固定 `0.179.0` Codex HTTP 身份、Standard/Lite 布局、固定头和 compact v2；模型描述符的 `minimal_client_version` 是硬门禁。 |
 | 直连 OpenAI API Key | 使用账号自己的 `base_url`、认证和上游协议；不走固定 OAuth 身份，模型目录通常是 `/models`。 |
 | WebSocket | 使用上游 WS 实现和 `0.146.0` 编译期兜底语义；每个上游 attempt 绑定账号，模型按轮映射。 |
 | OpenCode Go / Grok / 其他 multiprotocol 第三方 | 由平台清单或 `protocol_rules` 按模型选择 Responses、Chat Completions 或 Anthropic Messages；不要把 Codex OAuth 的出站形态套进去。 |
@@ -192,7 +192,7 @@ passthrough 开放时认证仍由账号提供，但普通 `model_mapping` 不重
 - 不要把 API Key、WS 或第三方 relay 的请求当成固定 OAuth HTTP 请求。
 - Standard/Lite 由最终账号和模型能力决定；未知能力允许保留请求声明或默认 Standard，但必须保持 `alignment_status=unverified`，不能把结构回退说成对齐通过。
 - 已知传输配置不兼容时要 fail-closed，不能静默回退普通 Go TLS 或其他版本。
-- 修改固定 HTTP 后至少检查 [0177 HTTP wire 回归](../../backend/internal/service/openai_codex_0177_reference_test.go)、[0177 TLS ClientHello 回归](../../backend/internal/pkg/tlsfingerprint/codex_0177_reference_test.go)、header order 和 compact/v2 回归；而不是只跑一个模型名单测。
+- 修改固定 HTTP 后至少检查 [0179 HTTP wire 回归](../../backend/internal/service/openai_codex_0179_reference_test.go)、[0179 Linux TLS 互操作回归](../../backend/internal/pkg/tlsfingerprint/codex_0179_reference_test.go)、header order 和 compact/v2 回归；而不是只跑一个模型名单测。
 
 ## 7. 定向回归
 

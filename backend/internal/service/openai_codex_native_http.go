@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	codexExecHTTPVersion             = "0.177.3"
+	codexExecHTTPVersion             = "0.179.0"
 	codexExecHTTPAcceptEncoding      = "zstd,gzip"
 	codexExecHTTPExcludeStreamFields = "delta.sequence_number,reasoning.added.encrypted_content"
 	codexExecHTTPExclude             = "tools,usage.attribution"

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -114,6 +115,21 @@ func bindRequestedReasoningEffort(c *gin.Context, body []byte, model string) {
 		return
 	}
 	c.Request = c.Request.WithContext(service.WithRequestedReasoningEffort(c.Request.Context(), *effort))
+}
+
+// Resolve Persistent against the selected channel and account for this attempt.
+// A cached top-level effort can otherwise hide an update sent under an alias.
+func stampMappedOpenAIRequestedEffort(result *service.OpenAIForwardResult, c *gin.Context, original []byte, channelModel, accountModel string) {
+	if result == nil || result.RequestedReasoningEffort != nil {
+		return
+	}
+	if openai.GPT63ModelID(channelModel) != "" || openai.GPT63ModelID(accountModel) != "" || openai.GPT63ModelID(result.UpstreamModel) != "" {
+		if effort := service.CanonicalRequestedReasoningEffort(original, channelModel, accountModel, result.UpstreamModel); effort != nil && *effort == "persistent" {
+			result.RequestedReasoningEffort = effort
+			return
+		}
+	}
+	stampOpenAIRequestedReasoningEffort(result, c)
 }
 
 func stampOpenAIRequestedReasoningEffort(result *service.OpenAIForwardResult, c *gin.Context) {

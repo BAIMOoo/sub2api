@@ -1,6 +1,6 @@
 # Sub2API 模型清单升级离线工具
 
-`scripts/model-upgrade/upgrade.py` 把本地模型清单对比、最小接口用例生成、发布前检查和脱敏验收证据汇总放在一个命令里。它面向当前 Sub2API 的 Codex 模型升级场景，默认复用仓内 `codex exec 0.177.3` 离线夹具入口。
+`scripts/model-upgrade/upgrade.py` 把本地模型清单对比、最小接口用例生成、发布前检查和脱敏验收证据汇总放在一个命令里。它面向当前 Sub2API 的 Codex 模型升级场景，默认复用仓内 `codex exec 0.179.0` 离线夹具入口。
 
 ## 边界
 
@@ -37,7 +37,7 @@ shasum -a 256 "$HOME/model-snapshot.json"
 python3 scripts/model-upgrade/upgrade.py compare \
   --old backend/internal/pkg/openai \
   --new "$HOME/model-snapshot.json" \
-  --pinned-version 0.177.3 \
+  --pinned-version 0.179.0 \
   --format json
 ```
 
@@ -125,7 +125,7 @@ python3 scripts/model-upgrade/upgrade.py compare \
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py compare \
   --old scripts/model-upgrade/examples/catalog-old.json \
   --new scripts/model-upgrade/examples/catalog-old.json \
-  --pinned-version 0.177.3
+  --pinned-version 0.179.0
 ```
 
 预期：新增、删除、字段变化和模型级用例均为空，退出码 `0`。
@@ -136,7 +136,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py compare \
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py compare \
   --old scripts/model-upgrade/examples/catalog-old.json \
   --new scripts/model-upgrade/examples/catalog-new.json \
-  --pinned-version 0.177.3
+  --pinned-version 0.179.0
 ```
 
 合成样例演示：
@@ -146,7 +146,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py compare \
 - `gpt-6.2-sol` 的上下文窗口、推理等级和输入模态字段变化；
 - 别名新增与一致的目标映射；
 - 新增模型的 Standard、Lite、Compact 用例，以及字段变化对应的定向用例；
-- 复用仓内 `TestForward_CodexExec0177NativeWireLayouts` 等精确离线入口。
+- 复用仓内 `TestForward_CodexExec0179NativeWireLayouts` 等精确离线入口。
 
 退出码为 `0` 表示对比本身没有本地一致性阻断；出现版本下限或别名不一致时退出 `1`。
 
@@ -156,7 +156,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py compare \
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py report \
   --old scripts/model-upgrade/examples/catalog-old.json \
   --new scripts/model-upgrade/examples/catalog-new.json \
-  --pinned-version 0.177.3 \
+  --pinned-version 0.179.0 \
   --evidence scripts/model-upgrade/examples/evidence-incomplete.json
 ```
 
@@ -175,7 +175,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py report \
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py report \
   --old scripts/model-upgrade/examples/catalog-old.json \
   --new scripts/model-upgrade/examples/catalog-new.json \
-  --pinned-version 0.177.3 \
+  --pinned-version 0.179.0 \
   --evidence scripts/model-upgrade/examples/evidence-complete.json \
   --format json
 ```
@@ -188,7 +188,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py report \
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py report \
   --old scripts/model-upgrade/examples/catalog-old.json \
   --new scripts/model-upgrade/examples/catalog-new.json \
-  --pinned-version 0.177.3 \
+  --pinned-version 0.179.0 \
   --evidence scripts/model-upgrade/examples/evidence-failed.json \
   --format json
 ```
@@ -230,14 +230,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/model-upgrade/upgrade.py compare \
 
 ## 复用现有离线入口
 
-工具只生成入口，不执行命令。当前 `0.177.3` 基线复用：
+工具只生成入口，不执行命令。当前 `0.179.0` 基线复用：
 
 | 目的 | 现有入口 |
 | --- | --- |
 | 版本下限 | `backend/internal/service/openai_codex_minimal_client_version_test.go` 的 `TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions` |
-| Standard/Lite/Compact | `backend/internal/service/openai_codex_0177_reference_test.go` 的 `TestForward_CodexExec0177NativeWireLayouts` |
-| HTTP 报文 | 同文件的 `TestCodex0177HTTPWireReference` |
-| 原生 TLS | `backend/internal/pkg/tlsfingerprint/codex_0177_reference_test.go` 的 `TestCodex0177ClientHelloMatchesNativeReference` |
+| Standard/Lite/Compact | `backend/internal/service/openai_codex_0179_reference_test.go` 的 `TestForward_CodexExec0179NativeWireLayouts` |
+| HTTP 报文 | 同文件的 `TestCodex0179HTTP` 和 `TestCodex0179Isolation` |
+| Linux TLS 互操作 | `backend/internal/pkg/tlsfingerprint/codex_0179_reference_test.go` 的 `TestCodex0179TLSInterop` |
 | 别名映射 | `backend/internal/pkg/openai/codex_bundled_models_test.go` 的 `TestBundledCodexMinimalClientVersionAliases` |
 
 工具打印的命令已使用 `GOMAXPROCS=1`、`-p 1 -parallel 1` 和单包 `-run`。当前 `backend/go.mod` 要求 Go `1.27.5`；本地工具链或缓存镜像版本不匹配时，不得降级验证或补网下载。本机是否需要执行、执行时如何施加 CPU/内存硬上限，按根目录 `AGENTS.md` 的约束处理；耗时和退出码应单独记录。不能把命令“已列出”写成“已执行通过”。

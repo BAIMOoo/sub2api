@@ -12,6 +12,8 @@ Keep HTTP capture and native TLS capture as two independent runs against the exa
 
 ## 2. Live model discovery before `codexlive`
 
+For a single authorized Astra check, follow the [runbook](../../../../docs/CODEX_ALIGNMENT_RUNBOOK.md#single-authorized-astra-check) and skip the full matrix and patrol below.
+
 Before running `codexlive`, query `/backend-api/codex/models?client_version=<target>` with the approved test OAuth token (never printing the token) to inspect current `slug`, `visibility`, `use_responses_lite`, and `minimal_client_version`. Do not assume retired slugs from older baselines (such as `gpt-5.5`) still work on `prolite` accounts.
 
 Verify live coverage on at least:
