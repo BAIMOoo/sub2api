@@ -92,7 +92,18 @@ GOMAXPROCS=2 go test -p 1 -parallel 1 -tags=unit ./internal/pkg/openai ./interna
 
 Fault injection is local/mock only. CI receives no production secrets and makes no live account calls.
 
+## Single authorized Astra check
+
+The approved patrol account may also serve this check. Record the authorized client, model, time window, shared quota and spending limit. Acquire the patrol lock before checking the catalog and hold it through completion. Stop if busy. Keep the official login directory isolated from production gateway tokens and refresh state. Never export, copy or convert login material. Use only the supported login and approved exit.
+
+1. Verify the [Pinned Egress Version](../FORK_CONTRACT.md) and published SHA-256 digests for the target Linux x86_64 CLI and code-mode host. Do not substitute the latest release or the scheduled baseline.
+2. Before any model call, require a successful authenticated refresh of the same account's official catalog with `client_version=<target>`. Confirm visible, compatible `gpt-6.3-astra` and Persistent support. Reject cached or bundled fallback lists even if a login record exists or the command succeeds. HTTP 200 alone does not establish availability. Stop on missing evidence. On authentication failure the owner must restore the official login before a fresh check.
+3. Proceed only if the selected client can enforce the spending limit and one upstream direct HTTP Responses POST across all attempts. Request Persistent explicitly with a short synthetic prompt. Allow no tool calls, continuation, retries, failover or replay. Stop even on timeout. A prompt alone cannot enforce these limits. Neither a patrol nor the full matrix below fits this budget. Filtering `codexlive` to Responses neither selects Persistent nor caps attempts. It cannot consume an official login directly.
+4. Record only sanitized version, model, requested and observed effort, attempt count, usage and outcome. Omit account identifiers, bodies and raw logs. The [0.179.0 Astra sample](../backend/internal/service/testdata/codex_exec_0179_linux_amd64/README.md) shows `persistent` in turn metadata despite `reasoning.effort=disabled`. Require the expected answer and upstream `response.completed` with status `completed`. Completion alone cannot confirm the applied effort. Mark missing evidence `unverified`. Keep official CLI, local candidate SHA, independent native TLS and production deployment results separate.
+
 ## Opt-in candidate live verification
+
+Run this full matrix only with explicit authorization for all routes and their request costs.
 
 Use an approved non-production test credential and record the exact candidate SHA. This test makes real, potentially billable supplier requests. It does not start the gateway server, connect to a database, refresh credentials, or change deployment or monitor state. It exercises the public forwarding methods with the real HTTP repository, not ingress authentication or deployment routing.
 
