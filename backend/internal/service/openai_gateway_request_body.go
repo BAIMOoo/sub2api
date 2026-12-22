@@ -1013,21 +1013,52 @@ func (s *OpenAIGatewayService) replaceModelInResponseBody(body []byte, fromModel
 	return body
 }
 
+// The cache baseline stays on the wire. Usage follows the last active update.
+func latestResponsesInputEffortFromMap(body map[string]any, model string) string {
+	items, _ := body["input"].([]any)
+	for i := len(items) - 1; i >= 0; i-- {
+		item, _ := items[i].(map[string]any)
+		if item["type"] != responsesConfigurationUpdate {
+			continue
+		}
+		reasoning, _ := item["reasoning"].(map[string]any)
+		effort, _ := reasoning["effort"].(string)
+		if recognizedResponsesEffort(model, effort) {
+			return strings.TrimSpace(effort)
+		}
+	}
+	return ""
+}
+
+// Persistent is a usage label only. Keep disabled on the Responses wire.
+func usageReasoningEffort(raw, model string, requested bool) string {
+	if isGPT63PersistentEffort(model, raw) {
+		return "persistent"
+	}
+	if requested {
+		return NormalizeMaxReasoningEffort(raw)
+	}
+	return normalizeOpenAIReasoningEffortForModel(raw, model)
+}
+
 func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel string) (value string, present bool) {
 	if reqBody == nil {
 		return "", false
 	}
 
+	if effort := latestResponsesInputEffortFromMap(reqBody, requestedModel); effort != "" {
+		return usageReasoningEffort(effort, requestedModel, false), true
+	}
 	// Primary: reasoning.effort
 	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
 		if effort, ok := reasoning["effort"].(string); ok {
-			return normalizeOpenAIReasoningEffortForModel(effort, requestedModel), true
+			return usageReasoningEffort(effort, requestedModel, false), true
 		}
 	}
 
 	// Fallback: some clients may use a flat field.
 	if effort, ok := reqBody["reasoning_effort"].(string); ok {
-		return normalizeOpenAIReasoningEffortForModel(effort, requestedModel), true
+		return usageReasoningEffort(effort, requestedModel, false), true
 	}
 
 	return "", false
@@ -1981,12 +2012,16 @@ func isOpenAICodexModel(model string) bool {
 // 非空候选；body 未携带 effort 时的模型后缀推导依次尝试每个候选——OAuth 的
 // normalizeCodexModel 会剥掉 upstreamModel 的 effort 后缀，只有原始模型名还留着。
 func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
-	reasoningEffort := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+	model := firstNonEmpty(modelCandidates...)
+	_, reasoningEffort := latestResponsesInputEffort(body, model, recognizedResponsesEffort)
+	if reasoningEffort == "" {
+		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+	}
 	if reasoningEffort == "" {
 		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
 	}
 	if reasoningEffort != "" {
-		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, firstNonEmpty(modelCandidates...))
+		normalized := usageReasoningEffort(reasoningEffort, model, false)
 		if normalized == "" {
 			return nil
 		}
@@ -2011,13 +2046,29 @@ func explicitRequestedReasoningEffortFromBody(body []byte) string {
 	return raw
 }
 
+// The requested model can be an alias. A resolved Astra candidate also
+// identifies the wire spelling of Persistent before the group ceiling.
+func requestedEffortModel(bodyModel string, candidates []string) string {
+	for _, candidate := range candidates {
+		if openai.GPT63ModelID(candidate) != "" {
+			return candidate
+		}
+	}
+	return bodyModel
+}
+
 // CanonicalRequestedReasoningEffort extracts the client-requested effort before
 // group policy rewriting and before model-family remapping (max -> xhigh).
 // Empty or unknown values return nil. "max" is preserved even for models that
 // later persist "xhigh".
 func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *string {
-	if raw := explicitRequestedReasoningEffortFromBody(body); raw != "" {
-		canonical := NormalizeMaxReasoningEffort(raw)
+	model := requestedEffortModel(gjson.GetBytes(body, "model").Str, modelCandidates)
+	_, raw := latestResponsesInputEffort(body, model, recognizedResponsesEffort)
+	if raw == "" {
+		raw = explicitRequestedReasoningEffortFromBody(body)
+	}
+	if raw != "" {
+		canonical := usageReasoningEffort(raw, model, true)
 		if canonical == "" {
 			return nil
 		}
@@ -2860,8 +2911,11 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 	if reqBody == nil {
 		return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
 	}
-	raw := ""
-	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
+	model, _ := reqBody["model"].(string)
+	model = requestedEffortModel(model, modelCandidates)
+	raw := latestResponsesInputEffortFromMap(reqBody, model)
+
+	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok && raw == "" {
 		if effort, ok := reasoning["effort"].(string); ok {
 			raw = strings.TrimSpace(effort)
 		}
@@ -2872,7 +2926,7 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 		}
 	}
 	if raw != "" {
-		canonical := NormalizeMaxReasoningEffort(raw)
+		canonical := usageReasoningEffort(raw, model, true)
 		if canonical == "" {
 			return nil
 		}

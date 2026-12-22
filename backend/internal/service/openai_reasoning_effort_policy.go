@@ -630,51 +630,18 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 		changed = true
 	}
 
-	if bytes.Contains(result, []byte(responsesConfigurationUpdate)) || JSONMayEscapePlainASCII(result) {
-		input := parseRawJSONView(result).Get("input")
-		if input.IsArray() {
-			// Codex CLI durably appends configuration_update items to input[] across
-			// turns without removing prior updates until compaction. Evaluate only the
-			// latest recognized update so superseded historical entries neither lock
-			// out a compliant turn under deny nor mutate prompt-cache prefixes under
-			// downgrade, while trailing empty/unrecognized strings cannot shadow an
-			// active disallowed effort.
-			lastIdx := -1
-			lastEffort := ""
-			idx := 0
-			input.ForEach(func(_, item gjson.Result) bool {
-				curIdx := idx
-				idx++
-				if item.Get("type").Str != responsesConfigurationUpdate {
-					return true
-				}
-				field := item.Get("reasoning.effort")
-				if !field.Exists() || field.Type != gjson.String {
-					return true
-				}
-				original := strings.TrimSpace(field.String())
-				if original == "" {
-					return true
-				}
-				if normalizeReasoningEffortMappingSource(original) != "" || isGPT63PersistentEffort(requestModel, original) {
-					lastIdx = curIdx
-					lastEffort = original
-				}
-				return true
-			})
-			if lastIdx >= 0 {
-				effective, mutated, err := evaluateEffort(lastEffort)
-				if err != nil {
-					return body, false, err
-				}
-				if mutated {
-					updated, err := sjson.SetBytes(result, fmt.Sprintf("input.%d.reasoning.effort", lastIdx), effective)
-					if err == nil {
-						result = updated
-						changed = true
-					}
-				}
+	// Only rewrite the active update. Earlier items form the cache prefix.
+	if idx, effort := latestResponsesInputEffort(result, requestModel, recognizedResponsesEffort); idx >= 0 {
+		effective, mutated, err := evaluateEffort(effort)
+		if err != nil {
+			return body, false, err
+		}
+		if mutated {
+			updated, err := sjson.SetBytes(result, fmt.Sprintf("input.%d.reasoning.effort", idx), effective)
+			if err != nil {
+				return body, false, err
 			}
+			result, changed = updated, true
 		}
 	}
 
@@ -751,42 +718,38 @@ func isGPT63PersistentEffort(model, effort string) bool {
 	return openai.GPT63ModelID(model) != "" && strings.EqualFold(strings.TrimSpace(effort), "disabled")
 }
 
-func isTrackedOpenAIConfigurationUpdateEffort(model, effort string) bool {
-	return normalizeReasoningEffortMappingSource(effort) != "" ||
-		isGPT63PersistentEffort(model, effort) ||
-		openai.ValidateGPT61ReasoningEffort(model, effort) != nil
+func recognizedResponsesEffort(model, effort string) bool {
+	return normalizeReasoningEffortMappingSource(effort) != "" || isGPT63PersistentEffort(model, effort)
 }
 
-// latestTrackedOpenAIConfigurationUpdateEffort returns the reasoning.effort of
-// the latest active configuration_update item in input[], ignoring empty or
-// unrecognized trailing entries so they cannot shadow an active disallowed value.
+// Validation must also see unsupported values, even when policy cannot map them.
 func latestTrackedOpenAIConfigurationUpdateEffort(body []byte, model string) string {
-	if len(body) == 0 || (!bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body)) {
-		return ""
+	_, effort := latestResponsesInputEffort(body, model, func(model, effort string) bool {
+		return recognizedResponsesEffort(model, effort) || openai.ValidateGPT61ReasoningEffort(model, effort) != nil
+	})
+	return effort
+}
+
+func latestResponsesInputEffort(body []byte, model string, accept func(string, string) bool) (int, string) {
+	if !bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body) {
+		return -1, ""
 	}
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
-		return ""
+		return -1, ""
 	}
-	lastEffort := ""
+	idx, last := 0, -1
+	var latest string
 	input.ForEach(func(_, item gjson.Result) bool {
-		if item.Get("type").Str != responsesConfigurationUpdate {
-			return true
+		if item.Get("type").Str == responsesConfigurationUpdate {
+			if effort := strings.TrimSpace(item.Get("reasoning.effort").Str); effort != "" && accept(model, effort) {
+				last, latest = idx, effort
+			}
 		}
-		field := item.Get("reasoning.effort")
-		if !field.Exists() || field.Type != gjson.String {
-			return true
-		}
-		original := strings.TrimSpace(field.String())
-		if original == "" {
-			return true
-		}
-		if isTrackedOpenAIConfigurationUpdateEffort(model, original) {
-			lastEffort = original
-		}
+		idx++
 		return true
 	})
-	return lastEffort
+	return last, latest
 }
 
 func openAIReasoningEffortPolicyFromContext(ctx context.Context) (maxEffort string, mappings []ReasoningEffortMapping, overLimit string, ok bool) {

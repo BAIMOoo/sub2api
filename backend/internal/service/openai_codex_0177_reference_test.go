@@ -217,6 +217,8 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 		{name: "standard", fixture: "standard.json", path: "/v1/responses"},
 		{name: "standard_summary", fixture: "standard.json", path: "/v1/responses", summary: true},
 		{name: "lite", fixture: "lite.json", path: "/v1/responses", lite: true},
+		{name: "standard_update", fixture: "standard.json", path: "/v1/responses"},
+		{name: "lite_update", fixture: "lite.json", path: "/v1/responses", lite: true},
 		{name: "astra_persistent", fixture: "astra.json", path: "/v1/responses", lite: true},
 		{name: "compact", fixture: "compact.json", path: "/v1/responses/compact", compact: true},
 	} {
@@ -224,6 +226,12 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/passthrough=%v", tc.name, passthrough), func(t *testing.T) {
 				body, err := os.ReadFile(filepath.Join("testdata", "codex_exec_0177_linux_amd64", tc.fixture))
 				require.NoError(t, err)
+				if strings.HasSuffix(tc.name, "_update") {
+					body, err = sjson.SetBytes(body, "reasoning.effort", "low")
+					require.NoError(t, err)
+					body, err = sjson.SetRawBytes(body, "input.-1", []byte(`{"type":"configuration_update","reasoning":{"effort":"high"}}`))
+					require.NoError(t, err)
+				}
 				if tc.summary {
 					body, err = sjson.SetBytes(body, "reasoning", map[string]any{"effort": "medium", "summary": "auto"})
 					require.NoError(t, err)
@@ -274,6 +282,13 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 				result, err := svc.Forward(context.Background(), c, account, body)
 				require.NoError(t, err)
 				require.NotNil(t, result)
+				if strings.HasSuffix(tc.name, "_update") {
+					require.NotNil(t, result.ReasoningEffort)
+					require.Equal(t, "high", *result.ReasoningEffort)
+				} else if tc.name == "astra_persistent" {
+					require.NotNil(t, result.ReasoningEffort)
+					require.Equal(t, "persistent", *result.ReasoningEffort)
+				}
 				require.NotNil(t, upstream.lastReq)
 				require.Equal(t, chatgptCodexURL, upstream.lastReq.URL.String())
 				require.Equal(t, "codex_exec", upstream.lastReq.Header.Get("originator"))
