@@ -227,6 +227,8 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 				body, err := os.ReadFile(filepath.Join("testdata", "codex_exec_0177_linux_amd64", tc.fixture))
 				require.NoError(t, err)
 				if strings.HasSuffix(tc.name, "_update") {
+					body, err = sjson.SetBytes(body, "client_metadata.originator", "codex_exec")
+					require.NoError(t, err)
 					body, err = sjson.SetBytes(body, "reasoning.effort", "low")
 					require.NoError(t, err)
 					body, err = sjson.SetRawBytes(body, "input.-1", []byte(`{"type":"configuration_update","reasoning":{"effort":"high"}}`))
@@ -315,6 +317,10 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 				require.Equal(t, forwardedMetadata["x-codex-installation-id"], upstream.lastReq.Header.Get("x-codex-installation-id"))
 				require.NotContains(t, forwardedMetadata, "mcp_attribution")
 
+				if strings.HasSuffix(tc.name, "_update") {
+					require.NotContains(t, forwardedMetadata, "originator")
+					delete(metadata, "originator")
+				}
 				maskCodexExecScopedIdentities(t, request)
 				maskCodexExecScopedIdentities(t, forwarded)
 				require.Equal(t, request, forwarded, "native 0.177.3 request fields, stream_options, prompts, tools, and item IDs must survive forwarding")

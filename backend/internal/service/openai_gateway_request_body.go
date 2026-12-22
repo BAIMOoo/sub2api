@@ -1013,6 +1013,18 @@ func (s *OpenAIGatewayService) replaceModelInResponseBody(body []byte, fromModel
 	return body
 }
 
+func responsesReasoningEffortFromMap(body map[string]any, model string) string {
+	reasoning, _ := body["reasoning"].(map[string]any)
+	raw, _ := reasoning["effort"].(string)
+	if strings.TrimSpace(raw) == "" && openai.GPT63ModelID(model) != "" {
+		experimental, _ := reasoning["experimental"].(map[string]any)
+		if _, ok := experimental["persistent"].(map[string]any); ok {
+			return "disabled"
+		}
+	}
+	return strings.TrimSpace(raw)
+}
+
 // The cache baseline stays on the wire. Usage follows the last active update.
 func latestResponsesInputEffortFromMap(body map[string]any, model string) string {
 	items, _ := body["input"].([]any)
@@ -1021,8 +1033,7 @@ func latestResponsesInputEffortFromMap(body map[string]any, model string) string
 		if item["type"] != responsesConfigurationUpdate {
 			continue
 		}
-		reasoning, _ := item["reasoning"].(map[string]any)
-		effort, _ := reasoning["effort"].(string)
+		effort := responsesReasoningEffortFromMap(item, model)
 		if recognizedResponsesEffort(model, effort) {
 			return strings.TrimSpace(effort)
 		}
@@ -1049,11 +1060,8 @@ func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel 
 	if effort := latestResponsesInputEffortFromMap(reqBody, requestedModel); effort != "" {
 		return usageReasoningEffort(effort, requestedModel, false), true
 	}
-	// Primary: reasoning.effort
-	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
-		if effort, ok := reasoning["effort"].(string); ok {
-			return usageReasoningEffort(effort, requestedModel, false), true
-		}
+	if effort := responsesReasoningEffortFromMap(reqBody, requestedModel); effort != "" {
+		return usageReasoningEffort(effort, requestedModel, false), true
 	}
 
 	// Fallback: some clients may use a flat field.
@@ -2015,7 +2023,7 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
 	model := firstNonEmpty(modelCandidates...)
 	_, reasoningEffort := latestResponsesInputEffort(body, model, recognizedResponsesEffort)
 	if reasoningEffort == "" {
-		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+		reasoningEffort = responsesReasoningEffort(gjson.GetBytes(body, "reasoning"), model)
 	}
 	if reasoningEffort == "" {
 		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
@@ -2035,8 +2043,8 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
 	return &value
 }
 
-func explicitRequestedReasoningEffortFromBody(body []byte) string {
-	raw := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+func explicitRequestedReasoningEffortFromBody(body []byte, model string) string {
+	raw := responsesReasoningEffort(gjson.GetBytes(body, "reasoning"), model)
 	if raw == "" {
 		raw = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
 	}
@@ -2065,7 +2073,7 @@ func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *
 	model := requestedEffortModel(gjson.GetBytes(body, "model").Str, modelCandidates)
 	_, raw := latestResponsesInputEffort(body, model, recognizedResponsesEffort)
 	if raw == "" {
-		raw = explicitRequestedReasoningEffortFromBody(body)
+		raw = explicitRequestedReasoningEffortFromBody(body, model)
 	}
 	if raw != "" {
 		canonical := usageReasoningEffort(raw, model, true)
@@ -2915,10 +2923,8 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 	model = requestedEffortModel(model, modelCandidates)
 	raw := latestResponsesInputEffortFromMap(reqBody, model)
 
-	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok && raw == "" {
-		if effort, ok := reasoning["effort"].(string); ok {
-			raw = strings.TrimSpace(effort)
-		}
+	if raw == "" {
+		raw = responsesReasoningEffortFromMap(reqBody, model)
 	}
 	if raw == "" {
 		if effort, ok := reqBody["reasoning_effort"].(string); ok {

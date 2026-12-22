@@ -137,6 +137,8 @@ func (policy codexHTTPPolicy) normalizeBody(
 	}
 	if metadata, ok := request["client_metadata"].(map[string]any); ok {
 		delete(metadata, responsesLiteWSMetadataKey)
+		// In the pinned 0.177.3 contract originator belongs to the HTTP header only.
+		delete(metadata, "originator")
 	}
 	if err := restoreAndValidateCodexHTTPStreamOptions(c, request); err != nil {
 		return nil, mode, err

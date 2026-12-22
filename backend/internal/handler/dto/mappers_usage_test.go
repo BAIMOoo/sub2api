@@ -332,3 +332,19 @@ func TestUsageLogFromService_PreservesHistoricalMissingImageSize(t *testing.T) {
 func f64Ptr(value float64) *float64 {
 	return &value
 }
+
+func TestUsageLogFromService_Persistent(t *testing.T) {
+	for _, actual := range []string{"persistent", "xhigh", "none", "unknown"} {
+		t.Run(actual, func(t *testing.T) {
+			requested := "persistent"
+			log := &service.UsageLog{RequestedReasoningEffort: &requested, ReasoningEffort: &actual}
+			require.Equal(t, &requested, UsageLogFromService(log).ReasoningEffort)
+			admin := UsageLogFromServiceAdmin(log)
+			if actual == requested {
+				require.Nil(t, admin.UpstreamReasoningEffort)
+			} else {
+				require.Equal(t, &actual, admin.UpstreamReasoningEffort)
+			}
+		})
+	}
+}

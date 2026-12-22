@@ -607,41 +607,49 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 		changed = true
 	}
 
-	// 公开 Responses API 用独立的持久推理配置，降档时不能同时保留该配置和固定档位。
-	const persistentPath = "reasoning.experimental.persistent"
-	if hasMax && openai.GPT63ModelID(requestModel) != "" && gjson.GetBytes(result, persistentPath).IsObject() {
+	// Public Persistent is an object, not a fixed effort. Downgrade the
+	// active object and preserve any unrelated experimental settings.
+	capPublicPersistent := func(path string) error {
+		if !hasMax || openai.GPT63ModelID(requestModel) == "" || !gjson.GetBytes(result, path+".experimental.persistent").IsObject() {
+			return nil
+		}
 		if deny || openai.ValidateGPT63ReasoningEffort(requestModel, canonicalMax) != nil {
-			return body, false, &ReasoningEffortOverLimitError{Requested: "persistent", Max: canonicalMax}
+			return &ReasoningEffortOverLimitError{Requested: "persistent", Max: canonicalMax}
 		}
-		updated, err := sjson.DeleteBytes(result, persistentPath)
+		updated, err := sjson.DeleteBytes(result, path+".experimental.persistent")
 		if err != nil {
-			return body, false, err
+			return err
 		}
-		if len(gjson.GetBytes(updated, "reasoning.experimental").Map()) == 0 {
-			updated, err = sjson.DeleteBytes(updated, "reasoning.experimental")
+		if len(gjson.GetBytes(updated, path+".experimental").Map()) == 0 {
+			updated, err = sjson.DeleteBytes(updated, path+".experimental")
 			if err != nil {
-				return body, false, err
+				return err
 			}
 		}
-		result, err = sjson.SetBytes(updated, "reasoning.effort", canonicalMax)
-		if err != nil {
-			return body, false, err
-		}
+		result, err = sjson.SetBytes(updated, path+".effort", canonicalMax)
 		changed = true
+		return err
+	}
+	if err := capPublicPersistent("reasoning"); err != nil {
+		return body, false, err
 	}
 
 	// Only rewrite the active update. Earlier items form the cache prefix.
 	if idx, effort := latestResponsesInputEffort(result, requestModel, recognizedResponsesEffort); idx >= 0 {
+		path := fmt.Sprintf("input.%d.reasoning", idx)
 		effective, mutated, err := evaluateEffort(effort)
 		if err != nil {
 			return body, false, err
 		}
 		if mutated {
-			updated, err := sjson.SetBytes(result, fmt.Sprintf("input.%d.reasoning.effort", idx), effective)
+			updated, err := sjson.SetBytes(result, path+".effort", effective)
 			if err != nil {
 				return body, false, err
 			}
 			result, changed = updated, true
+		}
+		if err := capPublicPersistent(path); err != nil {
+			return body, false, err
 		}
 	}
 
@@ -718,6 +726,15 @@ func isGPT63PersistentEffort(model, effort string) bool {
 	return openai.GPT63ModelID(model) != "" && strings.EqualFold(strings.TrimSpace(effort), "disabled")
 }
 
+// Use the Codex wire spelling internally for object-only public requests.
+func responsesReasoningEffort(reasoning gjson.Result, model string) string {
+	raw := strings.TrimSpace(reasoning.Get("effort").Str)
+	if raw == "" && openai.GPT63ModelID(model) != "" && reasoning.Get("experimental.persistent").IsObject() {
+		return "disabled"
+	}
+	return raw
+}
+
 func recognizedResponsesEffort(model, effort string) bool {
 	return normalizeReasoningEffortMappingSource(effort) != "" || isGPT63PersistentEffort(model, effort)
 }
@@ -742,7 +759,7 @@ func latestResponsesInputEffort(body []byte, model string, accept func(string, s
 	var latest string
 	input.ForEach(func(_, item gjson.Result) bool {
 		if item.Get("type").Str == responsesConfigurationUpdate {
-			if effort := strings.TrimSpace(item.Get("reasoning.effort").Str); effort != "" && accept(model, effort) {
+			if effort := responsesReasoningEffort(item.Get("reasoning"), model); effort != "" && accept(model, effort) {
 				last, latest = idx, effort
 			}
 		}

@@ -805,8 +805,14 @@ func adminUpstreamReasoningEffort(l *service.UsageLog) *string {
 		return nil
 	}
 	requested := userFacingReasoningEffort(l)
-	if requested != nil && service.NormalizeMaxReasoningEffort(*requested) == service.NormalizeMaxReasoningEffort(forwarded) {
-		return nil
+	if requested != nil {
+		// Unknown labels (including Persistent and none) have no fixed rank.
+		if strings.EqualFold(strings.TrimSpace(*requested), forwarded) {
+			return nil
+		}
+		if level := service.NormalizeMaxReasoningEffort(*requested); level != "" && level == service.NormalizeMaxReasoningEffort(forwarded) {
+			return nil
+		}
 	}
 	return &forwarded
 }
