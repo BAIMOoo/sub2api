@@ -51,7 +51,7 @@ func TestCodex0179Isolation(t *testing.T) {
 					req, err = svc.buildUpstreamRequest(context.Background(), c, tc.account, []byte(body), "test", true, "", false)
 				}
 				require.NoError(t, err)
-				defer req.Body.Close()
+				defer func() { require.NoError(t, req.Body.Close()) }()
 				out, fixed := codexHTTPAttemptBody(req)
 				require.Equal(t, tc.fixed, fixed)
 				if tc.fixed {

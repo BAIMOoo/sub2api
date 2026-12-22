@@ -56,7 +56,7 @@ func TestCodex0179TLSInterop(t *testing.T) {
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 	resp, err := client.Post(server.URL+"/backend-api/codex/responses", "application/json", strings.NewReader("{}"))
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { require.NoError(t, resp.Body.Close()) }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
