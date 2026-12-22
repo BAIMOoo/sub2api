@@ -87,13 +87,14 @@
 
 本节仅记录状态，不构成需求。
 
-| 项目 | 截至 2026-12-12 状态 |
+| 项目 | 截至 2026-12-22 的状态 |
 | --- | --- |
-| 当前 `main` | 已包含固定直接 HTTP `codex_exec 0.171.0 / Linux x86_64` 出站（`v0.2.25`）、显式 `direct_egress` 对齐监控（`v0.2.26`）与探针多账号白名单 `account_ids` / `user_agent_contract`（`v0.2.27` 链路）。尚未合入 `0.177.3` 与 `gpt-6.3-astra` 变更。 |
-| 候选分支 `codex/gpt63-astra-0177-rc`（已合流 P1/P2a/P2b；未合入 `main` / 未上线生产） | 当前候选已完成 `0.177.3` 固定直接 HTTP 出站基线代码、参考夹具与单包离线门禁（`version=0.177.3`、`x-codex-exclude-stream-fields`、`x-codex-exclude`、`x-codex-installation-id`、`stream_options` 无损透传及 Astra/dated alias 冷却守卫适配），并已合入 GPT-6.3 Astra 目录工作；尚待远端 CI 及人工合入/发布审批。 |
-| 当前生产运行态 | 尚未升级到 `0.177.3`；生产仍维持已部署的 `0.171.0` 基线状态，具体运行版本号与数据库迁移 `schema_migrations=306` 以停机发版记录及宿主机快照为准。 |
-| fork 更新源、监控、Cookie、HTTP 回归、Desktop 覆盖与依赖加固 | 已在 `main`；后续合并继续保护。 |
-| 宿主机私有 `codex-alignment` Approved Alignment Baseline | 保持原有已批准线上基线配置；不得在 `0.177.3` 合入 `main` 并完成生产发布验收前提前改写生产或监控基线。 |
+| 当前 `main` | 已合入 `codex/0179-http-persistent`（`b6d4aa77`）。直接 HTTP 出站固定为 `codex_exec 0.179.0 / Linux x86_64`，支持 GPT-6.3 Astra Persistent 的策略处理、动态强度更新和用量记录。WebSocket 兜底版本仍为 `0.146.0`，目录查询客户端版本仍为 `0.177.3`。 |
+| 合入验证 | 合并提交 [`b3b5f65d`](https://github.com/BAIMOoo/sub2api/commit/b3b5f65de127b2e25b7870b82b116034e128df6e) 已通过 [CI](https://github.com/BAIMOoo/sub2api/actions/runs/51085893635)、[Codex HTTP alignment](https://github.com/BAIMOoo/sub2api/actions/runs/51085893603) 和 [Security Scan](https://github.com/BAIMOoo/sub2api/actions/runs/51085893893)。 |
+| 验证范围 | [离线证据](docs/CODEX_0179_RESPONSES_EVIDENCE.md) 覆盖 HTTP 请求和路由发现阶段的原生 TLS 观测。实际 Responses POST 的原生 TLS、网关向真实供应商转发及上游是否采用 Persistent 均未验证。 |
+| 生产运行态 | 最近核对的生产版本为 `v0.2.33`，直接 HTTP 出站为 `0.177.3`。本次合入未发布新版本，未部署到生产。 |
+| fork 更新源、监控、Cookie、HTTP 回归、Desktop 覆盖与依赖加固 | 已在 `main`，后续合并继续保护。 |
+| 宿主机私有 `codex-alignment` Approved Alignment Baseline | 本次合入未切换监控基线。待生产部署验收通过后另行确认。 |
 
 只有实现真正集成，且最终 `main` 的同一 SHA 已通过相关检查，才更新上表。
 
