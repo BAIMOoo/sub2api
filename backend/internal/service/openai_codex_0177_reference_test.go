@@ -25,7 +25,12 @@ import (
 )
 
 func TestCodex0177HTTPWireReference(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "codex_exec_0177_linux_amd64", "http.json"))
+	testCodexHTTPWireReference(t, "codex_exec_0177_linux_amd64")
+}
+
+func testCodexHTTPWireReference(t *testing.T, dir string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", dir, "http.json"))
 	require.NoError(t, err)
 	var ref struct {
 		RequestLine                string            `json:"request_line"`
@@ -40,6 +45,15 @@ func TestCodex0177HTTPWireReference(t *testing.T) {
 		} `json:"conditional_body_fields"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &ref))
+	// The old fixture remains an inbound compatibility check. Only the
+	// explicitly approved version and User-Agent changed between captures.
+	if dir == "codex_exec_0177_linux_amd64" {
+		require.Equal(t, "0.177.3", ref.Headers["version"])
+		for _, field := range []string{"version", "user-agent"} {
+			ref.Headers[field] = strings.ReplaceAll(ref.Headers[field], "0.177.3", "0.179.0")
+		}
+	}
+	require.Equal(t, "0.179.0", ref.Headers["version"])
 	frameHeader, err := hex.DecodeString(ref.ZstdHeaderHex)
 	require.NoError(t, err)
 	require.NotEmpty(t, frameHeader)
@@ -162,7 +176,8 @@ func TestCodex0177HTTPWireReference(t *testing.T) {
 			turnMeta := gjson.GetBytes(decoded, "client_metadata.x-codex-turn-metadata").String()
 			require.NotEmpty(t, turnMeta)
 			require.Equal(t, installID, gjson.Get(turnMeta, "installation_id").String())
-			require.False(t, gjson.GetBytes(decoded, "client_metadata.mcp_attribution").Exists(), "0.177.3 omits client_metadata.mcp_attribution")
+			require.Equal(t, ref.Headers["originator"], gjson.GetBytes(decoded, "client_metadata.originator").String())
+			require.False(t, gjson.GetBytes(decoded, "client_metadata.mcp_attribution").Exists(), "0.179.0 omits client_metadata.mcp_attribution")
 
 			if tc.summary {
 				require.Equal(t, "auto", gjson.GetBytes(decoded, "reasoning.summary").String())
@@ -173,7 +188,7 @@ func TestCodex0177HTTPWireReference(t *testing.T) {
 			require.Contains(t, string(decoded), "caller task")
 			require.Contains(t, string(decoded), "caller history")
 			require.Equal(t, compact, HasCompactionTriggerInInput(decoded))
-			require.False(t, gjson.GetBytes(decoded, "instructions").Exists(), "codex exec 0.177.3 never sends top-level instructions")
+			require.False(t, gjson.GetBytes(decoded, "instructions").Exists(), "codex exec 0.179.0 never sends top-level instructions")
 			if tc.lite {
 				require.False(t, gjson.GetBytes(decoded, "tools").Exists(), "Lite mode never sends top-level tools")
 				if tc.tools {
@@ -199,8 +214,13 @@ func TestCodex0177HTTPWireReference(t *testing.T) {
 }
 
 func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
+	testCodexNativeWireLayouts(t, "codex_exec_0177_linux_amd64", "0.177.3")
+}
+
+func testCodexNativeWireLayouts(t *testing.T, dir, version string) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
-	const userAgent = "codex_exec/0.177.3 (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; 0.177.3)"
+	userAgent := fmt.Sprintf("codex_exec/%[1]s (Alpine Linux 3.24.4; x86_64) unknown (codex_exec; %[1]s)", version)
 	codexCanonicalUAMu.RLock()
 	previousResolver := codexCanonicalUAResolver
 	codexCanonicalUAMu.RUnlock()
@@ -220,11 +240,12 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 		{name: "standard_update", fixture: "standard.json", path: "/v1/responses"},
 		{name: "lite_update", fixture: "lite.json", path: "/v1/responses", lite: true},
 		{name: "astra_persistent", fixture: "astra.json", path: "/v1/responses", lite: true},
+		{name: "astra_capped", fixture: "astra.json", path: "/v1/responses", lite: true},
 		{name: "compact", fixture: "compact.json", path: "/v1/responses/compact", compact: true},
 	} {
 		for _, passthrough := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/passthrough=%v", tc.name, passthrough), func(t *testing.T) {
-				body, err := os.ReadFile(filepath.Join("testdata", "codex_exec_0177_linux_amd64", tc.fixture))
+				body, err := os.ReadFile(filepath.Join("testdata", dir, tc.fixture))
 				require.NoError(t, err)
 				if strings.HasSuffix(tc.name, "_update") {
 					body, err = sjson.SetBytes(body, "client_metadata.originator", "codex_exec")
@@ -248,7 +269,7 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 				c.Request.Header.Set("Content-Type", "application/json")
 				c.Request.Header.Set("User-Agent", userAgent)
 				c.Request.Header.Set("originator", "codex_exec")
-				c.Request.Header.Set("version", "0.177.3")
+				c.Request.Header.Set("version", version)
 				sessionID, ok := request["prompt_cache_key"].(string)
 				require.True(t, ok)
 				c.Request.Header.Set("session-id", sessionID)
@@ -281,12 +302,31 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 				account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
 				setCodexHTTPTestMode(account, gjson.GetBytes(body, "model").String(), tc.lite)
 				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-				result, err := svc.Forward(context.Background(), c, account, body)
+				ctx := context.Background()
+				if tc.name == "astra_capped" {
+					ctx = WithOpenAIReasoningEffortPolicy(ctx, "xhigh", nil, "downgrade")
+					require.Equal(t, "persistent", optionalStringValue(CanonicalRequestedReasoningEffort(body)))
+					// Change only the expected effective fields in the comparison copy.
+					base, ok := request["reasoning"].(map[string]any)
+					require.True(t, ok)
+					require.Equal(t, "disabled", base["effort"])
+					base["effort"] = "xhigh"
+					if version == "0.179.0" {
+						items, ok := request["input"].([]any)
+						require.True(t, ok)
+						require.NotEmpty(t, items)
+						require.Equal(t, map[string]any{"type": "configuration_update", "reasoning": map[string]any{"effort": "disabled"}}, items[len(items)-1])
+						items[len(items)-1] = map[string]any{"type": "configuration_update", "reasoning": map[string]any{"effort": "xhigh"}}
+					}
+				}
+				result, err := svc.Forward(ctx, c, account, body)
 				require.NoError(t, err)
 				require.NotNil(t, result)
 				if strings.HasSuffix(tc.name, "_update") {
 					require.NotNil(t, result.ReasoningEffort)
 					require.Equal(t, "high", *result.ReasoningEffort)
+				} else if tc.name == "astra_capped" {
+					require.Equal(t, "xhigh", optionalStringValue(result.ReasoningEffort))
 				} else if tc.name == "astra_persistent" {
 					require.NotNil(t, result.ReasoningEffort)
 					require.Equal(t, "persistent", *result.ReasoningEffort)
@@ -317,13 +357,15 @@ func TestForward_CodexExec0177NativeWireLayouts(t *testing.T) {
 				require.Equal(t, forwardedMetadata["x-codex-installation-id"], upstream.lastReq.Header.Get("x-codex-installation-id"))
 				require.NotContains(t, forwardedMetadata, "mcp_attribution")
 
-				if strings.HasSuffix(tc.name, "_update") {
-					require.NotContains(t, forwardedMetadata, "originator")
-					delete(metadata, "originator")
+				require.Equal(t, "codex_exec", forwardedMetadata["originator"])
+				if version == "0.177.3" {
+					metadata["originator"] = "codex_exec"
+				} else {
+					require.Equal(t, "codex_exec", metadata["originator"])
 				}
 				maskCodexExecScopedIdentities(t, request)
 				maskCodexExecScopedIdentities(t, forwarded)
-				require.Equal(t, request, forwarded, "native 0.177.3 request fields, stream_options, prompts, tools, and item IDs must survive forwarding")
+				require.Equal(t, request, forwarded, "native request fields, stream_options, prompts, tools, and item IDs must survive forwarding")
 			})
 		}
 	}

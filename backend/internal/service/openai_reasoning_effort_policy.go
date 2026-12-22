@@ -635,7 +635,10 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 	}
 
 	// Only rewrite the active update. Earlier items form the cache prefix.
-	if idx, effort := latestResponsesInputEffort(result, requestModel, recognizedResponsesEffort); idx >= 0 {
+	if idx, active := latestResponsesInputReasoning(result, requestModel, recognizedResponsesEffort); idx >= 0 {
+		// An explicit fixed effort still participates in deny mappings even
+		// when a public Persistent object determines the usage label.
+		effort := strings.TrimSpace(active.Get("effort").Str)
 		path := fmt.Sprintf("input.%d.reasoning", idx)
 		effective, mutated, err := evaluateEffort(effort)
 		if err != nil {
@@ -726,13 +729,13 @@ func isGPT63PersistentEffort(model, effort string) bool {
 	return openai.GPT63ModelID(model) != "" && strings.EqualFold(strings.TrimSpace(effort), "disabled")
 }
 
-// Use the Codex wire spelling internally for object-only public requests.
+// The public object requests Persistent independently of a fixed effort.
+// Match the ceiling policy when deriving both requested and effective usage.
 func responsesReasoningEffort(reasoning gjson.Result, model string) string {
-	raw := strings.TrimSpace(reasoning.Get("effort").Str)
-	if raw == "" && openai.GPT63ModelID(model) != "" && reasoning.Get("experimental.persistent").IsObject() {
+	if reasoning.Get("experimental.persistent").IsObject() && openai.GPT63ModelID(model) != "" {
 		return "disabled"
 	}
-	return raw
+	return strings.TrimSpace(reasoning.Get("effort").Str)
 }
 
 func recognizedResponsesEffort(model, effort string) bool {
@@ -741,26 +744,27 @@ func recognizedResponsesEffort(model, effort string) bool {
 
 // Validation must also see unsupported values, even when policy cannot map them.
 func latestTrackedOpenAIConfigurationUpdateEffort(body []byte, model string) string {
-	_, effort := latestResponsesInputEffort(body, model, func(model, effort string) bool {
+	_, active := latestResponsesInputReasoning(body, model, func(model, effort string) bool {
 		return recognizedResponsesEffort(model, effort) || openai.ValidateGPT61ReasoningEffort(model, effort) != nil
 	})
-	return effort
+	return strings.TrimSpace(active.Get("effort").Str)
 }
 
-func latestResponsesInputEffort(body []byte, model string, accept func(string, string) bool) (int, string) {
+func latestResponsesInputReasoning(body []byte, model string, accept func(string, string) bool) (int, gjson.Result) {
 	if !bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body) {
-		return -1, ""
+		return -1, gjson.Result{}
 	}
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
-		return -1, ""
+		return -1, gjson.Result{}
 	}
 	idx, last := 0, -1
-	var latest string
+	var latest gjson.Result
 	input.ForEach(func(_, item gjson.Result) bool {
 		if item.Get("type").Str == responsesConfigurationUpdate {
-			if effort := responsesReasoningEffort(item.Get("reasoning"), model); effort != "" && accept(model, effort) {
-				last, latest = idx, effort
+			reasoning := item.Get("reasoning")
+			if effort := responsesReasoningEffort(reasoning, model); effort != "" && accept(model, effort) {
+				last, latest = idx, reasoning
 			}
 		}
 		idx++

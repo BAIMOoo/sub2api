@@ -1016,7 +1016,7 @@ func (s *OpenAIGatewayService) replaceModelInResponseBody(body []byte, fromModel
 func responsesReasoningEffortFromMap(body map[string]any, model string) string {
 	reasoning, _ := body["reasoning"].(map[string]any)
 	raw, _ := reasoning["effort"].(string)
-	if strings.TrimSpace(raw) == "" && openai.GPT63ModelID(model) != "" {
+	if openai.GPT63ModelID(model) != "" {
 		experimental, _ := reasoning["experimental"].(map[string]any)
 		if _, ok := experimental["persistent"].(map[string]any); ok {
 			return "disabled"
@@ -2021,7 +2021,8 @@ func isOpenAICodexModel(model string) bool {
 // normalizeCodexModel 会剥掉 upstreamModel 的 effort 后缀，只有原始模型名还留着。
 func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
 	model := firstNonEmpty(modelCandidates...)
-	_, reasoningEffort := latestResponsesInputEffort(body, model, recognizedResponsesEffort)
+	_, active := latestResponsesInputReasoning(body, model, recognizedResponsesEffort)
+	reasoningEffort := responsesReasoningEffort(active, model)
 	if reasoningEffort == "" {
 		reasoningEffort = responsesReasoningEffort(gjson.GetBytes(body, "reasoning"), model)
 	}
@@ -2071,7 +2072,8 @@ func requestedEffortModel(bodyModel string, candidates []string) string {
 // later persist "xhigh".
 func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *string {
 	model := requestedEffortModel(gjson.GetBytes(body, "model").Str, modelCandidates)
-	_, raw := latestResponsesInputEffort(body, model, recognizedResponsesEffort)
+	_, active := latestResponsesInputReasoning(body, model, recognizedResponsesEffort)
+	raw := responsesReasoningEffort(active, model)
 	if raw == "" {
 		raw = explicitRequestedReasoningEffortFromBody(body, model)
 	}

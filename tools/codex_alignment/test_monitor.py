@@ -108,6 +108,31 @@ class EvidenceTests(unittest.TestCase):
         legacy_gateway.pop('user_agent_contract', None)
         self.assertEqual(compare_replay(native, legacy_gateway)['status'], 'drift')
 
+    def test_0179_metadata_originator(self):
+        sid = '11111111-1111-4111-8111-111111111111'
+        iid = '22222222-2222-4222-8222-222222222222'
+        turn = json.dumps({'installation_id': iid})
+        pairs = [('version', '0.179.0'), ('originator', 'codex_exec'), ('session-id', sid),
+                 ('x-codex-installation-id', iid), ('x-codex-turn-metadata', turn),
+                 ('x-codex-exclude-stream-fields', 'delta.sequence_number,reasoning.added.encrypted_content'),
+                 ('x-codex-exclude', 'tools,usage.attribution')]
+
+        def sample(src, originator):
+            meta = {'session_id': sid, 'x-codex-installation-id': iid, 'x-codex-turn-metadata': turn}
+            if originator is not None:
+                meta['originator'] = originator
+            return http_evidence(SECRET, 'POST', '/backend-api/codex/responses', pairs,
+                                 {'prompt_cache_key': sid, 'client_metadata': meta}, 45, src)
+
+        for value, status in [('codex_exec', 'pass'), (None, 'unverified'), ('wrong', 'drift')]:
+            with self.subTest(value=value):
+                src = sample('native', value)
+                dst = sample('gateway', value)
+                self.assertEqual(compare_replay(src, dst)['status'], status)
+                self.assertNotIn('wrong', json.dumps(src))
+        self.assertEqual(compare_replay(sample('native', 'codex_exec'),
+                                        sample('gateway', None))['status'], 'drift')
+
     def test_0177_headers_installation_id_and_stream_options_comparison(self):
         native_id = '11111111-1111-4111-8111-111111111111'
         gw_id = '22222222-2222-4222-8222-222222222222'

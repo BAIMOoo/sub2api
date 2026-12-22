@@ -468,6 +468,28 @@ describe('admin UsageTable tooltip', () => {
     expect(text).toContain('↳')
   })
 
+  it.each(['persistent', 'xhigh'])('shows Astra Persistent forwarded as %s', (upstream) => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{
+          request_id: 'req-astra',
+          model: 'gpt-6.3-astra',
+          reasoning_effort: 'persistent',
+          upstream_reasoning_effort: upstream,
+        }],
+        loading: false,
+        columns: [],
+      },
+      global: {
+        stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true },
+      },
+    })
+
+    expect(wrapper.text().match(/Persistent/g)).toHaveLength(1)
+    expect(wrapper.text().includes('↳')).toBe(upstream === 'xhigh')
+    expect(wrapper.text().includes('XHigh')).toBe(upstream === 'xhigh')
+  })
+
   it('shows a single reasoning effort when requested matches forwarded', () => {
     const wrapper = mount(UsageTable, {
       props: {

@@ -1,4 +1,8 @@
-# Codex 0.179.0 Responses 入站兼容性核验
+# Codex 0.179.0 Responses 兼容性核验
+
+[最后一阶段](#固定直接-http-出站升级)记录所有者批准后的静态升级。前两阶段是当时保留 0.177.3 出站的入站修复证据。
+
+## 历史入站基线
 
 2026-12-22，fork 基线及本地 origin/main 均为 `5389d521af9eb7338a0e257ab0731819b343453b`。保持固定直接 HTTP 出站 0.177.3 和上游 WS 身份。生产未访问。
 
@@ -40,3 +44,38 @@
 | N3 | 原分组策略独立检查顶层值和最后可识别的更新 | TestPublicPersistentCachePolicy 锁定原有限制。顶层超限且当前为 low 时，deny 仍拒绝，降档时限制顶层且用量为 low。已被后续更新覆盖的历史项保持原样。未放宽缓存策略。 |
 
 本轮未增加供应商调用，也未切换固定版本。合成 SSE 用量只用于测试入账字段，不代表供应商计费。
+
+## 固定直接 HTTP 出站升级
+
+2026-12-22 从干净的 `37fefe77382e00f8d6e7209ebc1e1cb80e7d0b6d` 开始。所有者本轮批准直接 HTTP 的 0.179.0 静态版本。验证覆盖本地候选，不更新生产与监控基线。本地 `origin/main` 仍指向 `5389d521af9eb7338a0e257ab0731819b343453b`，未刷新远端。
+
+### 官方实采与差异
+
+[实采方法与版本差异](../backend/internal/service/testdata/codex_exec_0179_linux_amd64/README.md)和[发布摘要、容器、各次压缩正文摘要](../backend/internal/service/testdata/codex_exec_0179_linux_amd64/provenance.json)配套使用。本轮同时核对官方 CLI 和 code-mode-host，使用只读断网容器、回环 HTTPS、合成认证、`Say ok` 和本地 SSE。早期仅 CLI 的采集记录继续保留。两次启动的工具和配置更新可不同。
+
+| 项目 | 观察与候选行为 |
+| --- | --- |
+| 版本与头序 | 0.177.3 基线在新断言下仍发旧版本。新捕获的固定头值仅 version 和 UA 改变。Standard、Lite、Compact、Cookie 与 turn state 的顺序未变。`TestCodex0179HTTP` 用实际请求构造器、头序写入器及 zstd 解码核对版本、元数据关联、正文与每次尝试的原文。 |
+| 元数据 | 官方 `core/src/client.rs` 在 HTTP 请求构建时传入 originator。新样本的 `client_metadata.originator` 全为 `codex_exec`，旧出站删除此字段。本次在固定 HTTP 最后一次整理会话元数据时写入。监控用布尔检查核对头和正文，双方同缺为 unverified，双方同错为 drift。旧版缺失字段不触发新版证据要求。 |
+| 正文与工具 | 最新 CLI 样本仍省略顶层 instructions。Standard、Compact 的 tools 多出 list_mcp_resources、list_mcp_resource_templates 和 read_mcp_resource，Lite、Astra 的 functions.exec 描述有变。网关保留调用方工具和提示。`TestForward_CodexExec0179NativeWireLayouts` 在普通、透传路径完整比对解码 JSON，仅归一账号隔离标识和明确预期的降档字段。保留 0158、0171、0177 历史输入测试。 |
+| 动态强度 | `core/src/session/reasoning_effort.rs` 按受信任历史和 pin 决定是否记录更新，`core/src/client.rs` 还检查模型能力。本轮 Lite 末项 low，Astra 末项 disabled。顶层同值。网关保留历史，不替外部客户端生成或去重更新。顶层及活动项分别受限，历史前缀不动。实采 Astra 在 xhigh 上限下两处均降为 xhigh，原始请求档 persistent。分歧值和旧缓存使用合成用例。 |
+| Compact 与流式 | 通过本地合成 plan 调用、超出阈值的用量事件和压缩结果得到三次 POST。第二次走 Responses V2，最后一项是 compaction_trigger，第三次携带 compaction。摘要为 auto 时实采 sequential_cutoff。gzip、zstd SSE 和错误体按仓内 repository 解压回归核对，另测了重试、首输出超时、套餐限制和版本拒绝。 |
+| 版本下限 | 两版官方 `models-manager/models.json` 均有 15 个模型，slug 集合、minimal_client_version、use_responses_lite、默认及支持的推理档位相同。仓内 5 项带最低版本的内置描述符最高为 Astra 的 0.177.0。门禁接受 0.179.0 并拒绝合成的 0.179.1 下限。真实套餐限制保留冷却和切号，已知版本滞后不误冷却。 |
+| TLS 互操作 | 另起仅信任临时根的隔离容器，不设客户端 CA 环境变量或代理，官方程序在三种模型上完成 TLS 1.3 与 HTTP/1.1。恢复原始容器信任根后，Standard 进程退出 1，服务端记录 60 次 unknown CA 告警，零 Responses POST。`TestCodex0179TLSInterop` 用独立 Linux 测试进程验证现有网关传输握手及 SSE，证书验证保持启用。未改 TLS profile，未采集或宣称 0.179.0 指纹相等。 |
+| 隔离 | `TestCodex0179Isolation` 以入站 0.177.3 和 9.99.9 核对固定 HTTP，WS 桥接调用实际的 upstreamWSWire 构造器，API Key 和桥接均核对未注入固定字段的正文。另有 Cookie、插件、TLS、OAuth、PAT 和 SetupToken 的模拟账号测试。WS 兜底 0.146.0，前端目录查询 0.177.3。 |
+
+### R2 与前序回归
+
+| 场景 | 基线与处理 |
+| --- | --- |
+| 混合 effort 和公开对象 | 原分组策略将对象视为超出固定档位，用量却记 low 或 high。官方 CLI 未给出混合样本。依据既有分组规则，`TestAstraMixedPersistent` 统一将对象记为 persistent，保留放行原文，降档移除对象并记录 xhigh。`TestAstraMixedPersistentRetainsValidation` 检查显式固定档的拒绝映射和非法值校验仍生效。 |
+| 首输出超时 | `config.go` 仅为 high、xhigh、max 指定额外超时。原行为符合约定，未新增配置或修改计时器。`TestAstraFirstOutputTimeout` 用 120 秒与 300 秒分别核对 high→low、low→max、high→Persistent、low→Persistent 受限至 xhigh。 |
+| WS v2 passthrough | `TestAstraPassthroughLocal` 以两个真实回环 WS 端点传递两帧 response.create。透传按既有约定忽略账号普通 model_mapping，测试采用渠道映射。首轮 alias→Astra 为 low，续轮省略模型并携带公开对象更新，原始档 persistent，实际帧与结果 xhigh，顶层仍为 low。非透传、桥接与 HTTP 账号和渠道映射另由 `TestAstraIngress`、`TestResponsesMappedPersistentUsage` 等覆盖。 |
+| OAuth 纯公开对象 | 旧版普通和透传会在分组处理后补入模型默认 low。`TestAstraPublicOAuth` 确认放行时不补固定档，保留对象、摘要和同级设置，降档时实际正文与用量同为 xhigh。 |
+
+### 本地验证边界
+
+- Go 1.27.5 使用无外网的容器和复用缓存，硬限 1 CPU、4 GiB，`GOMAXPROCS=1`、`GOMEMLIMIT=2600MiB`、`-p 1 -parallel 1 -count=1`。按 [离线工作流](../.github/workflows/codex-alignment.yml) 正则逐包跑 pkg/openai、pkg/tlsfingerprint、repository、service 和 server/middleware，另跑 handler、handler/dto 的定向回归及 pkg/codexprobe 的 `-race -run '^TestProbe'`。原 middleware 正则无匹配，已增加 GroupModelAllowlist。
+- 离线 Python 监控 69 项、模型升级工具 44 项。工具默认生成 0179 HTTP、正文和 Linux TLS 互操作测试入口，显式 0177 仍选历史夹具。
+- 按锁文件在临时目录安装公开依赖，禁用安装脚本，断网执行前端关键集及目录、用量、格式化等 42 个文件 723 项测试和 vue-tsc。回环展示真实 UsageTable、DataTable 和样式，合成两行。无头 Chrome 桌面 1120 像素及移动 392 像素视口分别核对 DOM 和截图。放行时一行 Persistent，降档时另显示 ↳ XHigh。
+- 未连接真实供应商或使用真实凭据。未运行正式账号的 WS、付费请求、全量 Go、集成、lint、远端 CI、迁移、生产巡检、发布或部署。未实测的供应商接受度、官方无工具 Lite、真实动态变档和线上版本均为 unverified。合成用量不代表账单。

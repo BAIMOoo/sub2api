@@ -119,6 +119,8 @@ func TestForward_CodexExec0171NativeWireLayouts(t *testing.T) {
 				forwardedInput, ok := forwarded["input"].([]any)
 				require.True(t, ok)
 				require.Len(t, forwardedInput, len(input))
+				require.Equal(t, "codex_exec", forwardedMetadata["originator"])
+				metadata["originator"] = "codex_exec"
 				maskCodexExecScopedIdentities(t, request)
 				maskCodexExecScopedIdentities(t, forwarded)
 				require.Equal(t, request, forwarded, "native 0.171.0 request fields, prompts, tools, and item IDs must survive forwarding")

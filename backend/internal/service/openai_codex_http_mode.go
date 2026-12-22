@@ -68,7 +68,7 @@ func resolveCodexHTTPMode(c *gin.Context, account *Account, model string, body [
 		}
 	}
 
-	// Pinned 0.177.3 captures establish Standard for gpt-5.5.
+	// Pinned 0.179.0 captures establish Standard for gpt-5.5.
 	if model == "gpt-5.5" && len(capability) == 0 {
 		return codexHTTPMode{
 			source:    codexHTTPModeSourceModelDefault,
@@ -137,8 +137,6 @@ func (policy codexHTTPPolicy) normalizeBody(
 	}
 	if metadata, ok := request["client_metadata"].(map[string]any); ok {
 		delete(metadata, responsesLiteWSMetadataKey)
-		// In the pinned 0.177.3 contract originator belongs to the HTTP header only.
-		delete(metadata, "originator")
 	}
 	if err := restoreAndValidateCodexHTTPStreamOptions(c, request); err != nil {
 		return nil, mode, err
@@ -162,7 +160,9 @@ func (policy codexHTTPPolicy) normalizeBody(
 		request["reasoning"] = map[string]any{}
 	}
 	if reasoning, ok := request["reasoning"].(map[string]any); ok {
-		if _, exists := reasoning["effort"]; !exists {
+		// Public Persistent already specifies a mode. Adding the model default
+		// here would change the effective effort after policy and usage extraction.
+		if _, exists := reasoning["effort"]; !exists && responsesReasoningEffortFromMap(request, model) == "" {
 			effort := ""
 			if metadata, ok := account.GetUpstreamModelMetadata(model); ok {
 				effort = metadata.DefaultReasoningLevel
@@ -391,6 +391,8 @@ func ensureCodexHTTPSession(c *gin.Context, account *Account, request map[string
 		metadata = map[string]any{}
 		request["client_metadata"] = metadata
 	}
+	// The fixed 0.179.0 HTTP contract carries originator in both places.
+	metadata["originator"] = "codex_exec"
 	session := firstNonEmptyString(request["prompt_cache_key"], metadata["session_id"])
 	if session == "" {
 		incoming := ""
@@ -579,7 +581,7 @@ func validateCodexHTTPStreamOptions(request map[string]any, raw any) error {
 			if !ok || text != codexExecHTTPReasoningSummaryDelivery {
 				return newOpenAIResponsesLiteValidationError(
 					"request.stream_options",
-					"stream_options.reasoning_summary_delivery only supports sequential_cutoff under the fixed Codex 0.177.3 HTTP contract",
+					"stream_options.reasoning_summary_delivery only supports sequential_cutoff under the fixed Codex 0.179.0 HTTP contract",
 				)
 			}
 		default:
@@ -592,7 +594,7 @@ func validateCodexHTTPStreamOptions(request map[string]any, raw any) error {
 	if !codexHTTPReasoningSummaryEnabled(request) {
 		return newOpenAIResponsesLiteValidationError(
 			"request.stream_options",
-			"stream_options.reasoning_summary_delivery requires reasoning.summary to be enabled under the fixed Codex 0.177.3 HTTP contract",
+			"stream_options.reasoning_summary_delivery requires reasoning.summary to be enabled under the fixed Codex 0.179.0 HTTP contract",
 		)
 	}
 	return nil

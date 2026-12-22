@@ -154,6 +154,9 @@ func (c *httpCapture) capture() error {
 		checks["session_matches_cache"] = cacheOK && cache != "" && c.request.Header.Get("session-id") == cache
 		meta, hasMeta := obj["client_metadata"].(map[string]any)
 		if hasMeta {
+			if originator, present := meta["originator"]; present {
+				checks["metadata_originator_matches"] = originator == "codex_exec" && c.request.Header.Get("originator") == "codex_exec"
+			}
 			checks["metadata_session_matches"] = meta["session_id"] == cache && cache != ""
 			checks["metadata_thread_matches"] = meta["thread_id"] == c.request.Header.Get("thread-id")
 			checks["window_matches"] = meta["x-codex-window-id"] == c.request.Header.Get("x-codex-window-id")

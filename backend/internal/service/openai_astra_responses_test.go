@@ -194,3 +194,161 @@ func TestPublicPersistentCachePolicy(t *testing.T) {
 	require.False(t, changed)
 	require.Equal(t, historical, got)
 }
+
+// The public object is a Persistent request even when a fixed effort is also
+// present. Group limits still have to inspect both representations.
+func TestAstraMixedPersistent(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"gpt-6.3-astra","reasoning":{"effort":"low","experimental":{"persistent":{}}}}`,
+		`{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"high","experimental":{"persistent":{}}}}]}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			_, _, err := ApplyOpenAIReasoningEffortPolicy([]byte(body), "xhigh", nil, "deny")
+			require.True(t, IsReasoningEffortPolicyDenied(err))
+			capped, changed, err := ApplyOpenAIReasoningEffortPolicy([]byte(body), "xhigh", nil, "downgrade")
+			require.NoError(t, err)
+			require.True(t, changed)
+			assertAstraUsage(t, capped, "xhigh", "xhigh")
+			assertAstraUsage(t, []byte(body), "persistent", "persistent")
+		})
+	}
+}
+
+func TestAstraMixedPersistentRetainsValidation(t *testing.T) {
+	const mixed = `{"model":"gpt-6.3-astra","input":[{"type":"configuration_update","reasoning":{"effort":"high","experimental":{"persistent":{}}}}]}`
+	_, _, err := ApplyOpenAIReasoningEffortPolicy([]byte(mixed), "", []ReasoningEffortMapping{{From: "high", To: "deny"}}, "")
+	require.True(t, IsReasoningEffortPolicyDenied(err))
+	require.Error(t, validateGPT61RawEffort([]byte(strings.Replace(mixed, "high", "bogus", 1)), astraUsageModel))
+}
+
+func TestAstraFirstOutputTimeout(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
+		OpenAIFirstOutputTimeoutSeconds:           120,
+		OpenAIHighEffortFirstOutputTimeoutSeconds: 300,
+	}}}
+	for _, tc := range []struct {
+		baseline, active, limit string
+		want                    time.Duration
+	}{
+		{"high", "low", "", 120 * time.Second},
+		{"low", "max", "", 300 * time.Second},
+		{"high", "disabled", "", 120 * time.Second},
+		{"low", "disabled", "xhigh", 300 * time.Second},
+	} {
+		body := []byte(fmt.Sprintf(`{"model":"gpt-6.3-astra","reasoning":{"effort":%q},"input":[{"type":"configuration_update","reasoning":{"effort":%q}}]}`, tc.baseline, tc.active))
+		out, _, err := ApplyOpenAIReasoningEffortPolicy(body, tc.limit, nil, "downgrade")
+		require.NoError(t, err)
+		effort := extractOpenAIReasoningEffortFromBody(out, astraUsageModel)
+		require.NotNil(t, effort)
+		require.Equal(t, tc.want, svc.openAIFirstOutputTimeout(*effort))
+	}
+}
+
+func TestAstraPublicOAuth(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, limit := range []string{"", "xhigh"} {
+			t.Run(fmt.Sprintf("passthrough=%t/limit=%s", passthrough, limit), func(t *testing.T) {
+				body := []byte(fmt.Sprintf(`{"model":"gpt-6.3-astra","reasoning":%s,"input":[{"role":"user","content":"hi"}]}`, publicPersistent))
+				account := codexBodyEncodingTestAccount(963)
+				account.Extra = map[string]any{"openai_oauth_passthrough": passthrough}
+				setCodexHTTPTestMode(account, astraUsageModel, true)
+				upstream := &httpUpstreamRecorder{resp: astraTestSSE("resp_persistent")}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				result, err := svc.Forward(WithOpenAIReasoningEffortPolicy(context.Background(), limit, nil, "downgrade"), c, account, body)
+				require.NoError(t, err)
+				require.Equal(t, "persistent", optionalStringValue(CanonicalRequestedReasoningEffort(body)))
+				actual := gjson.GetBytes(upstream.lastBody, "reasoning")
+				require.Equal(t, "all_turns", actual.Get("context").String())
+				require.Equal(t, "auto", actual.Get("summary").String())
+				require.Equal(t, int64(1), actual.Get("experimental.other").Int())
+				require.Equal(t, limit == "", actual.Get("experimental.persistent").IsObject())
+				require.Equal(t, limit, actual.Get("effort").String())
+				want := firstNonEmpty(limit, "persistent")
+				require.Equal(t, want, optionalStringValue(result.ReasoningEffort))
+				require.Equal(t, want, optionalStringValue(extractOpenAIReasoningEffortFromBody(upstream.lastBody, astraUsageModel)))
+			})
+		}
+	}
+}
+
+func TestAstraPassthroughLocal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	frames := make(chan []byte, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Version") == "0.179.0" || r.Header.Get("x-codex-exclude") != "" {
+			t.Error("fixed HTTP contract leaked into WS")
+		}
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		for _, id := range []string{"resp_a", "resp_b"} {
+			_, payload, err := conn.Read(ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			frames <- payload
+			if err := conn.Write(ctx, coderws.MessageText, astraTestCompleted(id)); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		_, _, _ = conn.Read(ctx)
+	}))
+	defer upstream.Close()
+	account := passthroughLifecycleAccount()
+	account.Credentials["base_url"] = upstream.URL
+	cfg := passthroughLifecycleConfig()
+	svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: &httpUpstreamRecorder{}, cache: &stubGatewayCache{}, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector()}
+	results := make(chan *OpenAIForwardResult, 2)
+	// Passthrough ignores ordinary account mappings. The channel hook
+	// resolves the request alias on each turn, including omitted models.
+	hooks := &OpenAIWSIngressHooks{MaxReasoningEffort: "xhigh", MapRequestModel: func(_ int, model string) (string, error) {
+		if model != "alias" {
+			return "", fmt.Errorf("unexpected model %q", model)
+		}
+		return astraUsageModel, nil
+	}, AfterTurn: func(_ int, result *OpenAIForwardResult, err error) {
+		if err == nil {
+			results <- result
+		}
+	}}
+	server, _ := startPassthroughHookRecordingServer(t, ctx, svc, account, hooks)
+	defer server.Close()
+	conn := dialPassthroughLifecycleClientWithPayload(t, server, `{"type":"response.create","model":"alias","reasoning":{"effort":"low"},"input":[{"role":"user","content":"one"}]}`)
+	defer conn.CloseNow()
+	for i := range 2 {
+		if i == 1 {
+			require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","reasoning":{"effort":"low"},"input":[{"role":"user","content":"two"},{"type":"configuration_update","reasoning":{"experimental":{"persistent":{}}}}]}`)))
+		}
+		event, err := readPassthroughLifecycleFrame(t, conn, 3*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+		select {
+		case result := <-results:
+			wire := <-frames
+			require.Equal(t, "response.create", gjson.GetBytes(wire, "type").String())
+			require.Equal(t, "low", gjson.GetBytes(wire, "reasoning.effort").String())
+			require.False(t, gjson.GetBytes(wire, "client_metadata.originator").Exists())
+			if i == 0 {
+				require.Equal(t, astraUsageModel, gjson.GetBytes(wire, "model").String())
+				require.Equal(t, "low", optionalStringValue(result.RequestedReasoningEffort))
+				require.Equal(t, "low", optionalStringValue(result.ReasoningEffort))
+			} else {
+				require.Equal(t, "persistent", optionalStringValue(result.RequestedReasoningEffort))
+				require.Equal(t, "xhigh", optionalStringValue(result.ReasoningEffort))
+				require.Equal(t, "xhigh", gjson.GetBytes(wire, "input.1.reasoning.effort").String())
+				require.False(t, gjson.GetBytes(wire, "input.1.reasoning.experimental.persistent").Exists())
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}

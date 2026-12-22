@@ -232,10 +232,7 @@ def compare_catalogs(old: dict[str, Any], new: dict[str, Any], pinned: str | Non
 
     return {
         "catalog_counts": {"old_models": len(old_models), "new_models": len(new_models), "old_aliases": len(old_aliases), "new_aliases": len(new_aliases)},
-        "catalog_versions": {
-            "old": old.get("catalog_version"),
-            "new": new.get("catalog_version"),
-        },
+        "catalog_versions": {"old": old.get("catalog_version"), "new": new.get("catalog_version")},
         "added": added,
         "removed": removed,
         "changed": changed,
@@ -246,13 +243,15 @@ def compare_catalogs(old: dict[str, Any], new: dict[str, Any], pinned: str | Non
 def _commands(fixture_version: str) -> dict[str, str]:
     major, minor, _ = _version_tuple(fixture_version, "--fixture-version")
     number = f"{major}{minor:03d}"
-    service = "cd backend && GOMAXPROCS=1 go test -p 1 -parallel 1 -run"
+    go_test = "cd backend && GOMAXPROCS=1 go test -tags=unit -p 1 -parallel 1 -run"
+    http_test = "^TestCodex0179(HTTP|Isolation)$" if number == "0179" else f"TestCodex{number}HTTPWireReference"
+    tls_test = "^TestCodex0179TLSInterop$" if number == "0179" else f"TestCodex{number}ClientHelloMatchesNativeReference"
     return {
-        "version_floor": f"{service} 'TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions' ./internal/service",
-        "alias_mapping": f"cd backend && GOMAXPROCS=1 go test -p 1 -parallel 1 -run 'TestBundledCodexMinimalClientVersionAliases' ./internal/pkg/openai",
-        "wire_layouts": f"{service} 'TestForward_CodexExec{number:0>4}NativeWireLayouts' ./internal/service",
-        "http_reference": f"{service} 'TestCodex{number:0>4}HTTPWireReference' ./internal/service",
-        "tls_reference": f"cd backend && GOMAXPROCS=1 go test -p 1 -parallel 1 -run 'TestCodex{number:0>4}ClientHelloMatchesNativeReference' ./internal/pkg/tlsfingerprint",
+        "version_floor": f"{go_test} 'TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions' ./internal/service",
+        "alias_mapping": f"{go_test} 'TestBundledCodexMinimalClientVersionAliases' ./internal/pkg/openai",
+        "wire_layouts": f"{go_test} 'TestForward_CodexExec{number:0>4}NativeWireLayouts' ./internal/service",
+        "http_reference": f"{go_test} '{http_test}' ./internal/service",
+        "tls_reference": f"{go_test} '{tls_test}' ./internal/pkg/tlsfingerprint",
     }
 
 def interface_cases(comparison: dict[str, Any], new: dict[str, Any], fixture_version: str) -> list[dict[str, Any]]:
@@ -305,7 +304,7 @@ def pre_release_checklist(comparison: dict[str, Any], fixture_version: str) -> l
         {"id": "version_floor", "kind": "command", "requirement": "固定出口版本不低于所有模型最低版本", "command": commands["version_floor"]},
         {"id": "wire_layouts", "kind": "command", "requirement": f"复用 {fixture_version} Standard/Lite/Compact 离线夹具", "command": commands["wire_layouts"]},
         {"id": "http_reference", "kind": "command", "requirement": f"复用 {fixture_version} HTTP 报文参考测试", "command": commands["http_reference"]},
-        {"id": "tls_reference", "kind": "command", "requirement": f"复用 {fixture_version} 原生 TLS ClientHello 参考测试", "command": commands["tls_reference"]},
+        {"id": "tls_reference", "kind": "command", "requirement": f"复用 {fixture_version} Linux TLS 离线回归", "command": commands["tls_reference"]},
         {"id": "alias_mapping", "kind": "command", "requirement": "核对本地努力级别、日期与 Compact 别名映射", "command": commands["alias_mapping"]},
     ]
     items.extend(
@@ -543,8 +542,8 @@ def run_cli(argv: Iterable[str] | None = None) -> int:
     def add_common(subparser: Parser) -> None:
         subparser.add_argument("--old", required=True, help="旧模型清单文件或 codex_*.json 目录")
         subparser.add_argument("--new", required=True, help="新模型清单文件或 codex_*.json 目录")
-        subparser.add_argument("--pinned-version", help="当前固定出口版本，例如 0.177.3")
-        subparser.add_argument("--fixture-version", default="0.177.3", help="已有离线夹具版本，默认 0.177.3")
+        subparser.add_argument("--pinned-version", help="当前固定出口版本，例如 0.179.0")
+        subparser.add_argument("--fixture-version", default="0.179.0", help="已有离线夹具版本，默认 0.179.0")
         subparser.add_argument("--format", choices=("human", "json"), default="human")
 
     compare = subparsers.add_parser("compare", help="只比较清单并生成用例与检查单")

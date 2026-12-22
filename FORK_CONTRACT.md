@@ -1,6 +1,6 @@
 # BAIMOoo Sub2API Fork 合约
 
-最后确认日期：2026-12-12。
+最后确认日期：2026-12-22。
 
 本文记录 fork 所有者已经确认的意图，供新会话、评审和上游合并使用。它有意与实现状态分开：写在这里的需求，不代表 `main` 已经实现。
 
@@ -8,13 +8,13 @@
 
 ## 核心产品需求
 
-对于 Codex 和 ChatGPT 账号通道，任意调用方都应能通过直接 HTTP 入口提交自己的 agent 任务。Sub2API 必须保留调用方的任务、指令、历史、推理状态、工具和工具结果，再发出固定的官方 `codex exec 0.177.3` HTTP 出站约定：
+对于 Codex 和 ChatGPT 账号通道，任意调用方都应能通过直接 HTTP 入口提交自己的 agent 任务。Sub2API 必须保留调用方的任务、指令、历史、推理状态、工具和工具结果，再发出固定的官方 `codex exec 0.179.0` HTTP 出站约定：
 
 ```text
 任意 agent harness
   -> Sub2API 直接 HTTP
   -> Codex 和 ChatGPT 账号通道
-  -> codex_exec 0.177.3 / Linux x86_64
+  -> codex_exec 0.179.0 / Linux x86_64
 ```
 
 调用方无需自报为 Codex。目标是统一**出站模型请求**，而不是用 Codex 工作区替换调用方的提示词或工具体系。
@@ -26,17 +26,21 @@
 | 入站范围 | 直接 HTTP 的 Responses、Chat Completions、Messages、透传和 compact，包括未被识别的 agent harness，以及没有 Codex User-Agent 的调用方。 |
 | 上游范围 | Codex 和 ChatGPT 账号协议：OAuth、PAT 和 SetupToken。直连 OpenAI API Key 与第三方上游继续使用各自约定。 |
 | 客户端身份 | 不再将 Codex UA 或 `codex_cli_only` 作为准入条件。保留正常的 API Key 鉴权、额度、账号、分组与权限检查。 |
-| 出站身份 | 由服务端决定目标身份。本合约将 HTTP 出站固定为 `codex exec 0.177.3 / Linux x86_64`（Pinned Egress Version）；入站版本、账号手动身份、模型元数据与自动版本发现都不能改变它。 |
+| 出站身份 | 由服务端决定目标身份。本合约将 HTTP 出站固定为 `codex exec 0.179.0 / Linux x86_64`（Pinned Egress Version）；入站版本、账号手动身份、模型元数据与自动版本发现都不能改变它。 |
 | 版本滞后门禁 | Pinned Egress Version 必须由人工显式批准静态升级，同时通过自动化单测与离线对齐 CI 硬门禁强制约束其始终不低于仓内所有内置 Codex 模型清单声明的 Model Minimal Client Version。 |
 | 400 防误杀 | 明示客户端版本过旧/不支持的 Codex 上游 `400` 不得触发 30 分钟 per-model 冷却或切号重试；在直接 HTTP 固定出站模式下，当账号已同步元数据或内置模型清单声明的 Model Minimal Client Version 已高于当前 Pinned Egress Version 时，即使 `400` 正文命中套餐受限短语也跳过冷却与切号并记录结构化告警日志，防止号池被误冷却并放大为 `429`。真实套餐受限 `400` 保留原有冷却与切号行为。 |
 | 任务语义 | 保留指令、历史、受支持的推理字段、内部元数据、工具声明、工具参数与结果、ID 以及跨轮引用。不得静默删除或截短任务内容；无法无损转换时必须返回明确的不兼容错误。 |
 | 生成控制 | 不支持的长度、采样、温度或停止控制可以忽略，但必须记录字段名。该例外不能用于修改提示词、历史、工具或结果。 |
-| Standard / Lite | 根据最终账号和模型能力选择，并严格对齐 `codex exec 0.177.3` 正文布局：Standard 模式省略顶层 `instructions`（非空指令作为 `input` 开头的 `developer` message，保留顶层 `tools`），Lite 模式无工具声明时不插入空的 `additional_tools` 载体；合法允许并无损保留带 `reasoning.summary` 场景的 `stream_options`（如 `{"reasoning_summary_delivery":"sequential_cutoff"}`），不再强注入 `client_metadata.mcp_attribution`。能力未知时保留请求声明的模式，未声明则默认 Standard，并记录 `alignment_status=unverified`。结构性回退不代表通过对齐。 |
-| 传输 | 校验固定身份、有序 HTTP 头（严格以 `0.177.3` Linux x86_64 实采结果为准，含 `x-codex-exclude-stream-fields`、`x-codex-exclude`、`x-codex-installation-id` 与 `accept-encoding: zstd,gzip`；保持 `DisableCompression` 防止 Go 隐式注入 `Accept-Encoding: gzip`，并通过既有响应解压层安全处理 `gzip`/`zstd` 流式 SSE 与 4xx/5xx 错误体）、正文布局、zstd 格式与解压后内容，以及官方原生 TLS 指纹。已知传输不兼容时必须失败关闭，不得静默回退到普通 Go TLS、其他版本或插件传输。 |
+| Standard / Lite | 根据最终账号和模型能力选择，并严格对齐 `codex exec 0.179.0` 正文布局：Standard 模式省略顶层 `instructions`（非空指令作为 `input` 开头的 `developer` message，保留顶层 `tools`），Lite 模式无工具声明时不插入空的 `additional_tools` 载体；合法允许并无损保留带 `reasoning.summary` 场景的 `stream_options`（如 `{"reasoning_summary_delivery":"sequential_cutoff"}`），固定 `client_metadata.originator=codex_exec`，不强注入 `client_metadata.mcp_attribution`。能力未知时保留请求声明的模式，未声明则默认 Standard，并记录 `alignment_status=unverified`。结构性回退不代表通过对齐。 |
+| 传输 | 校验固定身份、有序 HTTP 头（严格以 `0.179.0` Linux x86_64 实采结果为准，含 `x-codex-exclude-stream-fields`、`x-codex-exclude`、`x-codex-installation-id` 与 `accept-encoding: zstd,gzip`；保持 `DisableCompression` 防止 Go 隐式注入 `Accept-Encoding: gzip`，并通过既有响应解压层安全处理 `gzip`/`zstd` 流式 SSE 与 4xx/5xx 错误体）、正文布局、zstd 格式与解压后内容，以及官方原生 TLS 指纹。已知传输不兼容时必须失败关闭，不得静默回退到普通 Go TLS、其他版本或插件传输。 |
 | 证据 | 接受分层证据：原生 TLS 可与 HTTP、正文、压缩分开采集。必须记录来源和边界，不得将两次独立采集声称为一次完整原生交易。证据缺失只能是 `unverified`，不能是 `pass`。 |
 | 真实账号 | 对每种实际可用的凭据类型做真实验证。OAuth、PAT、SetupToken 仍是必需实现范围；暂时没有可用账号的类型必须自动化测试并标记为未实测。 |
 | WebSocket | 完整 WebSocket 入站链路（包括 WS→HTTP 桥接）与上游编译期兜底版本常量（`0.146.0`）使用上游行为。fork 的 Codex HTTP 身份、Cookie、TLS profile 和正文传输不得泄漏进这条链路。上游自身的 WS 问题等待上游修复。 |
-| compact | 在保留兼容 HTTP 入口的同时使用官方 `0.177.3` 出站行为（`remote_compaction_v2` + `compaction_trigger`）。不得假设旧 `/responses/compact` 上游端点仍然存在。 |
+| compact | 在保留兼容 HTTP 入口的同时使用官方 `0.179.0` 出站行为（`remote_compaction_v2` + `compaction_trigger`）。不得假设旧 `/responses/compact` 上游端点仍然存在。 |
+
+### 2026-12-22 固定直接 HTTP 出站升级
+
+所有者明确批准将上述直接 HTTP 的 Pinned Egress Version 从 `0.177.3` 静态升级至 `0.179.0`。本次仅验证功能互操作，保留现有传输隔离与失败关闭策略，不改造 TLS 指纹。保留入站兼容性修复，WebSocket（含桥接）、API Key、第三方通道和 Catalog Client Version 不随之升级。此前决策的版本号作为历史记录保留。此批准不包括合入、发布、部署或切换宿主机 Approved Alignment Baseline。
 
 ### 2026-11-19、2026-11-24 与 2026-12-12 评审决策
 

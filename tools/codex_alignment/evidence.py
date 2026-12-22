@@ -178,6 +178,8 @@ def http_evidence(secret, method, path, pairs, body, wire_size, source):
         meta = body.get('client_metadata')
         has_meta = isinstance(meta, dict)
         if has_meta:
+            if 'originator' in meta:
+                checks['metadata_originator_matches'] = meta['originator'] == plain.get('originator') == 'codex_exec'
             checks['metadata_session_matches'] = bool(cache) and meta.get('session_id') == cache
             checks['metadata_thread_matches'] = meta.get('thread_id') == plain.get('thread-id')
             checks['window_matches'] = meta.get('x-codex-window-id') == plain.get('x-codex-window-id')
@@ -404,6 +406,15 @@ def compare_replay(native, gateway):
             'header_turn_metadata_installation_matches',
             'body_turn_metadata_installation_matches',
         ))
+
+    for headers, meta, checks, prefix in (
+        (native_headers, native_meta, required_native_checks, 'native'),
+        (gateway_headers, gateway_meta, required_gateway_checks, 'gateway'),
+    ):
+        if (_parse_version_tuple(headers.get('version')) or ()) >= (0, 179, 0):
+            checks.append('metadata_originator_matches')
+            if 'originator' not in meta:
+                missing_evidence.append('missing_' + prefix + '_metadata:originator')
 
     if not gateway_formats:
         missing_evidence.append('missing_identity_formats')

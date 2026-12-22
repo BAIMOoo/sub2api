@@ -41,7 +41,7 @@ jobs:
         run: >-
           go test -tags=unit ./internal/pkg/openai ./internal/pkg/tlsfingerprint ./internal/repository
           ./internal/service ./internal/server/middleware
-          -run 'Codex|Zstd|Compact|OpenAI.*(Retry|Failover|Timeout|401|429|5xx)|HTTPUpstream.*(Disconnect|Timeout)|Alignment' -count=1
+          -run 'Codex|Zstd|Compact|OpenAI.*(Retry|Failover|Timeout|401|429|5xx)|HTTPUpstream.*(Disconnect|Timeout)|Alignment|TestAstra|TestPublicPersistent|OpenAIGateway_FixedHTTP400|OpenAIWSHTTPBridgeAndHTTPUseSeparateTransports|GroupModelAllowlist' -count=1
       - name: Record immutable provenance
         if: always()
         env:
@@ -54,7 +54,7 @@ jobs:
           Path('alignment-provenance.json').write_text(json.dumps({
               'source_sha': os.environ['SOURCE_SHA'], 'run_id': os.environ['RUN_ID'],
               'scope': 'offline_http_contracts', 'live_provider_tested': False,
-              'approved_body_fixture_version': '0.177.3'}))
+              'approved_body_fixture_version': '0.179.0'}))
           PY
       - uses: actions/upload-artifact@v6
         if: always()

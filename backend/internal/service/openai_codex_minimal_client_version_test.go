@@ -29,14 +29,14 @@ func validateCodexPinnedEgressFloors(pinned string, floors map[string]string) er
 func TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions(t *testing.T) {
 	pinned := NormalizeCodexClientVersion(codexExecHTTPVersion)
 	require.NotEmpty(t, pinned, "pinned egress version must be a valid Codex client version")
-	require.Equal(t, "0.177.3", pinned)
+	require.Equal(t, "0.179.0", pinned)
 
 	bundled := openai.BundledCodexModelMinimalClientVersions()
 	require.NotEmpty(t, bundled, "expected embedded Codex model manifests to declare minimal_client_version")
 	require.NoError(t, validateCodexPinnedEgressFloors(pinned, bundled))
 
-	bundled["synthetic-future-model"] = "0.177.4"
-	require.ErrorContains(t, validateCodexPinnedEgressFloors(pinned, bundled), "0.177.4")
+	bundled["synthetic-future-model"] = "0.179.1"
+	require.ErrorContains(t, validateCodexPinnedEgressFloors(pinned, bundled), "0.179.1")
 }
 
 func TestCodexUpstreamFallbackVersionAndIsolationInvariants(t *testing.T) {
@@ -48,7 +48,7 @@ func TestCodexUpstreamFallbackVersionAndIsolationInvariants(t *testing.T) {
 	pinNativeHTTPTestIdentity(t)
 
 	// Direct OpenAI API-key and WebSocket accounts must never inherit the pinned
-	// 0.177.3 HTTP identity or accept-encoding header.
+	// 0.179.0 HTTP identity or accept-encoding header.
 	for _, tc := range []struct {
 		name      string
 		transport OpenAIClientTransport
