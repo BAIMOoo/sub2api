@@ -3,8 +3,10 @@
 package tlsfingerprint
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // Exercise certificate verification and HTTP exchange with the unchanged
@@ -25,6 +28,7 @@ func TestCodex0179TLSInterop(t *testing.T) {
 	// root so this test is independent of other tests and their execution order.
 	const child = "SUB2API_TEST_CODEX_TLS_LOOPBACK"
 	if os.Getenv(child) != "1" {
+		t.Run("NativeHTTPFallbackOffer", checkNativeHTTPFallbackOffer)
 		executable, err := os.Executable()
 		require.NoError(t, err)
 		cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestCodex0179TLSInterop$")
@@ -57,4 +61,37 @@ func TestCodex0179TLSInterop(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Equal(t, "data: {\"type\":\"response.completed\"}\n\n", string(body))
+}
+
+// Compare the two CLI observations only. The fallback span failed during
+// routing discovery, before any Responses POST could be observed.
+func checkNativeHTTPFallbackOffer(t *testing.T) {
+	read := func(path string) []byte {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.True(t, gjson.ValidBytes(data))
+		return data
+	}
+	provenance := gjson.ParseBytes(read("../../service/testdata/codex_exec_0179_linux_amd64/provenance.json"))
+	require.Equal(t, "rust-v0.179.0", provenance.Get("release_tag").String())
+	require.Equal(t, "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316", provenance.Get("binaries.codex.extracted_binary_sha256").String())
+	capture := provenance.Get("layers.native_http_fallback_offer")
+	for _, key := range []string{"temporary_container_trust_root", "ca_environment_override", "proxy"} {
+		require.Equal(t, "false", capture.Get(key).Raw, key)
+	}
+	require.Equal(t, "responses_http", capture.Get("span").String())
+	require.Equal(t, "workspace_routing_discovery", capture.Get("stage").String())
+	require.Positive(t, capture.Get("identical_offers").Int())
+	require.Positive(t, capture.Get("unknown_ca_alerts_whole_run").Int())
+	require.Equal(t, "0", capture.Get("responses_posts").Raw)
+	require.Equal(t, "1", capture.Get("exit_code").Raw)
+	raw := read("testdata/codex_exec_0179_linux_amd64_clienthello.json")
+	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), capture.Get("fixture_sha256").String())
+	offer := gjson.ParseBytes(raw)
+	old := gjson.ParseBytes(read("testdata/codex_exec_0177_linux_amd64_clienthello.json"))
+	for _, key := range []string{"sni", "legacy_version", "tls_record_version", "session_id_bytes", "cipher_suites", "compression_methods", "extensions.10", "extensions.11", "extensions.13", "extensions.43", "extensions.45"} {
+		require.JSONEq(t, old.Get(key).Raw, offer.Get(key).Raw, key)
+	}
+	require.JSONEq(t, old.Get("extension_lengths.#.type").Raw, offer.Get("extension_order").Raw)
+	require.JSONEq(t, old.Get("key_share_lengths.#.group").Raw, offer.Get("extensions.51").Raw)
 }

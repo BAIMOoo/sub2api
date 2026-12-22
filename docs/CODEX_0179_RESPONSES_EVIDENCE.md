@@ -79,3 +79,49 @@
 - 离线 Python 监控 69 项、模型升级工具 44 项。工具默认生成 0179 HTTP、正文和 Linux TLS 互操作测试入口，显式 0177 仍选历史夹具。
 - 按锁文件在临时目录安装公开依赖，禁用安装脚本，断网执行前端关键集及目录、用量、格式化等 42 个文件 723 项测试和 vue-tsc。回环展示真实 UsageTable、DataTable 和样式，合成两行。无头 Chrome 桌面 1120 像素及移动 392 像素视口分别核对 DOM 和截图。放行时一行 Persistent，降档时另显示 ↳ XHigh。
 - 未连接真实供应商或使用真实凭据。未运行正式账号的 WS、付费请求、全量 Go、集成、lint、远端 CI、迁移、生产巡检、发布或部署。未实测的供应商接受度、官方无工具 Lite、真实动态变档和线上版本均为 unverified。合成用量不代表账单。
+
+## 2026-12-22 补验清单
+
+起点 `244faa1c6e7cf6299fb94be0540ca3662f520b7e`，授权和候选均为直接 HTTP 0.179.0。本地缓存 `origin/main` 为上文 5389d521a，`git show origin/main:backend/internal/service/openai_codex_native_http.go` 为 0.177.3。远端 main、生产与宿主机批准值未刷新。下列“前验”仅指上文已有本地记录，不能转作新提交的结果。
+
+### 阶段一
+
+- 对照 GitHub API `repos/openai/codex/releases/tags/rust-v0.179.0` 的 release 487135826，重新下载该发布的两份 musl 归档。解包前后分别 `shasum -a 256`，全部匹配 [provenance](../backend/internal/service/testdata/codex_exec_0179_linux_amd64/provenance.json)，容器内 `codex --version` 为 0.179.0。
+- 对 `backend/internal/service/testdata/codex_exec_{0177,0179}_linux_amd64/` 用 Python json.load 比较 http.json，除 version、user-agent 外头值、头序、摘要流式选项及 zstd 描述相同。standard、lite、astra、compact 四份 JSON 顶层键集相同，metadata 仅新增 originator。具体内容差异见上表。复用原检查 CA 下的采集，未保留压缩原文，无法重算原压缩字节摘要。
+- 新增 `backend/internal/pkg/tlsfingerprint/testdata/codex_exec_0179_linux_amd64_clienthello.json`。详见[原生回退取证](../backend/internal/service/testdata/codex_exec_0179_linux_amd64/README.md#independent-native-trust-run-2026-12-22)。仅回退 span 内的路由发现可比。原始信任拒绝本地证书，POST 级别未验。0158、0171、0177 保留为历史入站兼容及 0177 TLS 比较依据。
+
+### 阶段二逐项复核
+
+后端文件相对 `backend/internal/`。Go 复验入口为单包 `GOMAXPROCS=1 GOMEMLIMIT=2600MiB go test -tags=unit -count=1 -p 1 -parallel 1 -run REGEX ./internal/PACKAGE`，使用 codex-alignment.yml 正则，另含下表头序、Cookie、指令和冷却用例。表内已注明本次静态检查与前验边界。
+
+| 路径 | 复核结果及未动原因 |
+| --- | --- |
+| service/openai_codex_native_http.go、openai_gateway_service.go | 固定 0.179.0，WS 兜底 0.146.0。TestCodex0179Isolation 前验通过。 |
+| service/openai_codex_exec_lite.go、openai_codex_http_mode.go | 工具、指令位置同实采。baseline_selected 与 unverified 分列，日志取 codexExecHTTPVersion。 |
+| service/openai_codex_version_cooldown_guard.go、openai_codex_version_cooldown_guard_test.go | 前验版本拒绝及真实套餐分支通过，沿用已有判断。 |
+| pkg/openai/codex_bundled_models.go | Astra 0.177.0 下限满足，未发现需同步的目录变化。 |
+| pkg/tlsfingerprint/httporder.go、profiles.go、httporder_test.go | 头序及显式 accept-encoding 不变。TestOpenAIHeaderOrder、TestNewOrderedWriteConn 单列，原生证据不用于改写生产 profile。 |
+| pkg/codexprobe/probe.go、wire.go、probe_test.go、repository/codex_alignment_probe.go | UA 结构不变，沿用 direct_egress、account_ids 和发行版名特例。TestProbe 前验含 race。 |
+| service/openai_codex_0179_reference_test.go | TestCodex0179HTTP、Isolation 及 TestForward_CodexExec0179NativeWireLayouts 前验通过，复用四份正文。 |
+| pkg/tlsfingerprint/codex_0179_reference_test.go | 原 TestCodex0179TLSInterop 补验前单跑通过。新增 NativeHTTPFallbackOffer 子测读取独立来源、校验摘要和 0177 公共字段，原握手测试保留。 |
+| service/openai_codex_version_floor_test.go、openai_codex_minimal_client_version_test.go | 前一文件不存在，下限和上游隔离由后一文件 TestCodexPinnedEgressVersionMeetsBundledMinimalClientVersions、TestCodexUpstreamFallbackVersionAndIsolationInvariants 覆盖。 |
+| service/openai_codex_exec_wire_contract_test.go、openai_instructions_fork_contract_test.go | 旧格式提升与调用方指令所有权保持。额外选择 TestOpenAIPassthroughForkInstructionsAreCallerOwned。 |
+| repository/http_upstream_codex_decompression_test.go、upstream_cookie_jar_test.go | 压缩响应及账号 Cookie 前验通过，另选 UpstreamCookie。 |
+| frontend/src/api/codex.ts、api/__tests__/codex.spec.ts、components/keys/__tests__/UseKeyModal.spec.ts（均在 frontend/src 下） | grep 核对三处目录版本均为 0.177.3。未动 UI。前验已跑，本轮 pnpm 9 离线缺 components-sdk，pnpm 11 缺 airtracker 元数据，未重跑 Vitest。 |
+| .github/workflows/codex-alignment.yml | approved_body_fixture_version 已为 0.179.0，远端结果未知。 |
+| tools/codex_alignment/{evidence,runner,capture,test_monitor,test_reporting}.py | 0179 originator 与 0177 安装 ID 门槛并存。runner 的首个 hello 不提供 HTTP 回退定位，未用于本次取证。监控行为保留。 |
+| scripts/model-upgrade/{upgrade,test_upgrade,test_preflight}.py | 既有 Linux 测试名包含新子测，旧版本入口保留。 |
+| FORK_CONTRACT.md、GLOSSARY.md | 已批准 0179，未集成，不改历史状态，无新术语。 |
+| docs/CODEX_EXEC_WIRE_CONTRACT.md、CODEX_ALIGNMENT_MONITOR.md、CODEX_ALIGNMENT_RUNBOOK.md | 前者补充证据范围，后两者已区分候选和宿主机批准值。 |
+
+### 后续门禁
+
+3. 推送与三项远端 CI 未授权。OAuth、PAT、SetupToken 各路由、工具续轮和实时模型目录均未验，需独立真实调用许可。
+4. 合入、Release 新标签与生产停机升级分别待批准。Release 必需，未验证镜像摘要、数据库或生产健康。
+5. 部署验收后方可授权同步 /opt/sub2api-alignment 与 build.json、备份调整 /etc/sub2api-alignment/config.json、检查 /var/lib/sub2api-alignment-deployment-20261018/observer.json 和 /etc/systemd/system/codex-alignment.service.d/egress.conf、仅核对 /var/lib/sub2api-alignment/native-home/auth.json 到期及账号摘要。以上及沙箱 acceptance、两个 timer 均未执行。
+6. 全局技能历史、工单回填与关闭均未授权，待验收证据。
+
+### 补验执行记录
+
+- `UV_OFFLINE=1 uv run --with-requirements tools/codex_alignment/requirements.txt python -m unittest discover -s tools/codex_alignment -p 'test_*.py' -v` 69 项通过。`python3 -m unittest discover -s scripts/model-upgrade -p 'test_*.py' -v` 44 项通过。
+- `gofmt -l` 检查改动的 Go 文件，`git diff --check` 无输出。Python 对 0179 offer 逐字段与 0177 公共投影比较，无差异。Docker 在初次 Go 握手测试通过后停止，新的 Go 子测、逐包复验、race 及 vet 需以最终提交的独立执行结果为准。

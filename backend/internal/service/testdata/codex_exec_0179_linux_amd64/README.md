@@ -28,3 +28,32 @@ The summary, state and cookie probes use gpt-5.5. `summary1` additionally sets `
 ## TLS interoperability
 
 In a separate run, leave the client CA environment unset and mount the ephemeral test CA as the disposable container's trust bundle. Standard, Lite and Astra completed HTTP/1.1 exchanges over TLS 1.3 on the loopback listener. With the original container trust bundle the Standard probe failed with unknown CA alerts before any Responses POST. The Go gateway uses a separate Linux loopback test with an isolated temporary trust root. No TLS implementation or profile changed. ClientHello equality for 0.179.0, external providers and real credentials remain unverified.
+
+### Independent native trust run, 2026-12-22
+
+The [offer](../../../pkg/tlsfingerprint/testdata/codex_exec_0179_linux_amd64_clienthello.json)
+belongs only to provenance layer `native_http_fallback_offer`. Use the image,
+verified executables and synthetic Standard invocation above with a fresh
+temporary home. Keep the original trust bundle, pass only HOME, CODEX_HOME,
+PATH and RUST_LOG to the CLI and serve an untrusted temporary chatgpt.com
+certificate on 127.0.0.1:443. Do not install the certificate.
+
+- Filter stderr in memory with `codex_core::client=trace,reqwest::connect=debug,codex_backend_client=debug,codex_api=trace,codex_client=trace,codex_core::workspace=trace`.
+  Pair each reqwest connection start to chatgpt.com with the next accept in
+  FIFO order. Only inspect a hello after the fallback warning, with both
+  `transport="responses_http"` and `http.method="POST"` in its span.
+  Exclude all earlier attempts. Reject incomplete records and unmatched starts.
+- Peek the first TLS record before server negotiation. Use
+  `tools/codex_alignment/capture.py:parse_hello` on the handshake, retaining
+  record version, session ID length and the local destination name as well.
+  No raw traffic, random values, key material or logs are stored.
+- Two runs yielded 12 equal fallback projections each (59 and 60 unknown CA
+  alerts across each entire run respectively). The fixture uses the second
+  run, which also recorded the three extra fields. Exit 1, routing discovery
+  failure after fallback, zero completed handshakes and zero POSTs. The span
+  describes intent. FIFO attribution does not identify the encrypted URL or
+  prove a ClientHello for the Responses POST itself.
+- All shared fields match 0177, including extension order and key share
+  groups. Extension and key share lengths were not measured. No full
+  fingerprint or gateway equality claim follows. Recheck with
+  `TestCodex0179TLSInterop/NativeHTTPFallbackOffer` on Linux.

@@ -48,3 +48,7 @@
 ## 历史边界
 
 `main`（`v0.2.24`）使用早期固定 `0.158.0` 出站基线，线上因 `0.158.0` 低于 `gpt-6.2-sol` / `gpt-6.2-astra` 的 `minimal_client_version: 0.166.0` 已临时回退至 `v0.2.23`（数据库维持 `schema_migrations=306`）；更早基线 `9fc36883b` / WS 修复 `c3ed2d993` 使用动态身份规则。扣费合并队列未改，等待上游修复；合入 `main`、发布与生产部署（含停机升级及监控基线切换）均受 [#20](https://github.com/BAIMOoo/sub2api/issues/20) 人工门禁控制。
+
+## 0.179.0 原生信任根补验
+
+[独立回环采集](../backend/internal/service/testdata/codex_exec_0179_linux_amd64/README.md#independent-native-trust-run-2026-12-22)仅定位至 HTTP 回退 span 内的路由发现阶段。原生信任根拒绝本地证书，未发出 Responses POST。与 0177 可比较的 ClientHello 字段一致，未比较扩展及密钥共享长度。实际 POST 的独立原生 TLS 证据仍为 unverified。临时根握手、HTTP 检查 CA 采集及网关回环各自独立。

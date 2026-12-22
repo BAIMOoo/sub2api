@@ -61,6 +61,18 @@
       "model": "gpt-5.5",
       "unknown_ca_alerts": 60,
       "responses_posts": 0
+    },
+    "native_http_fallback_offer": {
+      "fixture_sha256": "edf8cd03301ab310c9a3522ff5e32176fa4e8eb22d78c4be7231cb1f34083aa7",
+      "temporary_container_trust_root": false,
+      "ca_environment_override": false,
+      "proxy": false,
+      "span": "responses_http",
+      "stage": "workspace_routing_discovery",
+      "identical_offers": 12,
+      "unknown_ca_alerts_whole_run": 60,
+      "exit_code": 1,
+      "responses_posts": 0
     }
   },
   "single_native_end_to_end_capture": false
